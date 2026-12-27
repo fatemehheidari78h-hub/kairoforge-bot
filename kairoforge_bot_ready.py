@@ -105,11 +105,16 @@ TEXT = {
         "ai_off": "❌ غير مفعّل",
         "about": "👤 <b>معلومات البوت</b>\n• المالك: @{owner}\n• القناة: @{channel}\n• المطور: {dev}",
         "cleared": "🧹 تم مسح سجل المحادثة.",
-        "join": "⚠️ اشترك في القناة @{channel} أولاً ثم اضغط «تحققت».",
+        "join": (
+            "🔒 <b>البوت مقفل</b>\n\n"
+            "<blockquote>حتى ينفتح البوت اشترك بقناة المطور @{channel}</blockquote>\n"
+            "1️⃣ اضغط «اشترك بالقناة»\n"
+            "2️⃣ ارجع واضغط «تحقق من الاشتراك»"
+        ),
         "join_btn": "📢 اشترك بالقناة",
-        "check_btn": "✅ تحققت",
-        "joined": "✅ تم التحقق، أرسل سؤالك.",
-        "not_joined": "لم تشترك بعد",
+        "check_btn": "✅ تحقق من الاشتراك",
+        "joined": "🎉 تم التحقق، انفتح البوت",
+        "not_joined": "❌ بعدك ما مشترك. اشترك بالقناة ثم اضغط تحقق.",
         "name_rule": "✍️ أرسل اسماً بالعربي أو الإنجليزي لا يزيد على {max} حرفاً.",
         "decor_title": "✨ <b>{count} شكلاً — اضغط على أي شكل لنسخه</b>",
         "no_ai": "⚠️ حل الأسئلة غير مفعّل حالياً. على المالك إضافة مفتاح GEMINI_API_KEY.",
@@ -147,11 +152,16 @@ TEXT = {
         "ai_off": "❌ Not enabled",
         "about": "👤 <b>About this bot</b>\n• Owner: @{owner}\n• Channel: @{channel}\n• Developer: {dev}",
         "cleared": "🧹 Chat history cleared.",
-        "join": "⚠️ Join the channel @{channel} first, then tap “I joined”.",
+        "join": (
+            "🔒 <b>The bot is locked</b>\n\n"
+            "<blockquote>Join the developer's channel @{channel} to unlock it</blockquote>\n"
+            "1️⃣ Tap “Join Channel”\n"
+            "2️⃣ Come back and tap “Verify”"
+        ),
         "join_btn": "📢 Join Channel",
-        "check_btn": "✅ I joined",
-        "joined": "✅ Verified. Send your question.",
-        "not_joined": "You have not joined yet",
+        "check_btn": "✅ Verify",
+        "joined": "🎉 Verified, the bot is unlocked",
+        "not_joined": "❌ You have not joined yet. Join the channel, then tap Verify.",
         "name_rule": "✍️ Send a name in Arabic or English, up to {max} characters.",
         "decor_title": "✨ <b>{count} styles — tap any one to copy it</b>",
         "no_ai": "⚠️ Question solving is not enabled yet. The owner needs to add GEMINI_API_KEY.",
@@ -431,6 +441,15 @@ def main_keyboard(lang: str, active: str = "ai") -> dict:
     return {"inline_keyboard": rows}
 
 
+def send_join_gate(chat_id: int) -> None:
+    lang = get_lang(chat_id)
+    t = TEXT[lang]
+    send(chat_id, t["join"].format(channel=CHANNEL_USERNAME), {"inline_keyboard": [
+        [button(t["join_btn"], url=f"https://t.me/{CHANNEL_USERNAME}", style="primary")],
+        [button(t["check_btn"], "check_join", style="success")],
+    ]})
+
+
 def banner_text(chat_id: int) -> str:
     lang = get_lang(chat_id)
     t = TEXT[lang]
@@ -487,9 +506,12 @@ def is_channel_member(user_id: int) -> bool:
 
     if not res.get("ok"):
         reason = str(res.get("description", "")).lower()
-        log(f"Membership check failed for user={user_id}: {reason}")
-        # إذا لم يكن البوت مشرفاً في القناة فلا يمكنه التحقق، فلا نحظر الجميع
-        return "member list is inaccessible" in reason or "chat not found" in reason
+        # الاشتراك إجباري: إذا تعذر التحقق يبقى البوت مقفلاً
+        log(
+            f"Membership check failed for user={user_id}: {reason} "
+            f"(the bot must be an admin in @{CHANNEL_USERNAME})"
+        )
+        return False
 
     member = res.get("result", {})
     status = member.get("status", "")
@@ -705,10 +727,11 @@ def handle_callback(cq: dict) -> None:
     msg_id = msg.get("message_id")
     user_id = cq.get("from", {}).get("id", chat_id)
 
-    def answer(text: str = None):
+    def answer(text: str = None, alert: bool = False):
         payload = {"callback_query_id": cq.get("id")}
         if text:
             payload["text"] = text
+            payload["show_alert"] = alert
         tg_call("answerCallbackQuery", payload)
 
     def redraw():
@@ -727,6 +750,15 @@ def handle_callback(cq: dict) -> None:
     lang = get_lang(chat_id)
     t = TEXT[lang]
 
+    # كل الأزرار مقفلة على غير المشتركين
+    if not is_channel_member(user_id):
+        if data == "check_join":
+            answer(t["not_joined"], alert=True)
+        else:
+            answer()
+            send_join_gate(chat_id)
+        return
+
     if data.startswith("mode:") and data[5:] in MODES:
         set_mode(chat_id, data[5:])
         answer(f"{t['activated']}: {MODES[data[5:]][lang][0]}")
@@ -742,11 +774,11 @@ def handle_callback(cq: dict) -> None:
         answer()
         clear_history(chat_id)
     elif data == "check_join":
-        if is_channel_member(user_id):
-            answer()
-            send(chat_id, t["joined"], reply_keyboard(lang))
-        else:
-            answer(t["not_joined"])
+        answer(t["joined"])
+        tg_call("deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
+        set_mode(chat_id, "ai")
+        send(chat_id, t["joined"], reply_keyboard(lang))
+        send_panel(chat_id)
     else:
         answer()
 
@@ -800,6 +832,13 @@ def handle_message(msg: dict, update_id) -> None:
     lang = get_lang(chat_id)
     t = TEXT[lang]
 
+    # الاشتراك الإجباري قبل أي أمر أو سؤال، ما عدا تغيير اللغة
+    if not is_channel_member(user_id):
+        if command == "/lang" or action == "lang":
+            toggle_language(chat_id)
+        send_join_gate(chat_id)
+        return
+
     if command == "/start" or action == "start":
         # كل بدء تشغيل يرجع للوضع العام
         set_mode(chat_id, "ai")
@@ -830,13 +869,6 @@ def handle_message(msg: dict, update_id) -> None:
         set_mode(chat_id, mode)
         title, hint = MODES[mode][lang]
         send(chat_id, f"<b>{title}</b>\n{hint}", reply_keyboard(lang))
-        return
-
-    if not is_channel_member(user_id):
-        send(chat_id, t["join"].format(channel=CHANNEL_USERNAME), {"inline_keyboard": [
-            [button(t["join_btn"], url=f"https://t.me/{CHANNEL_USERNAME}", style="primary")],
-            [button(t["check_btn"], "check_join", style="success")],
-        ]})
         return
 
     if size > MAX_FILE_BYTES:
