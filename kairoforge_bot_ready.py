@@ -1,9 +1,12 @@
+import hashlib
+import hmac
 import json
 import os
 import threading
 import time
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qsl
 import requests
 
 # ==============================================================================
@@ -16,6 +19,10 @@ GEMINI_API_KEY = (os.getenv("GEMINI_API_KEY") or os.getenv("GEMINI_API_KEY_VALUE
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip().rstrip("/")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "kairoforge_secret").strip()
 PORT = int(os.getenv("PORT", "8080"))
+
+# رابط الواجهة الزجاجية (Telegram Mini App) — يجب أن يكون HTTPS
+_PUBLIC_DOMAIN = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
+WEBAPP_URL = WEBHOOK_URL or (f"https://{_PUBLIC_DOMAIN}" if _PUBLIC_DOMAIN else "")
 
 CHANNEL_USERNAME = os.getenv("CHANNEL_USERNAME", "V65VV").strip().lstrip("@")
 OWNER_USERNAME = os.getenv("OWNER_USERNAME", "V6v5V").strip().lstrip("@")
@@ -105,35 +112,45 @@ def tg_call(method: str, payload: dict) -> dict:
         return {"ok": False, "error": str(e)}
 
 
-def main_keyboard() -> dict:
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "🤖 مساعد عام", "callback_data": "mode:ai"},
-                {"text": "🧮 حل مسائل", "callback_data": "mode:solve"},
-            ],
-            [
-                {"text": "🔓 أدوات فك/أمان", "callback_data": "mode:decode"},
-                {"text": "💻 هندسة وأكواد", "callback_data": "mode:code"},
-            ],
-            [
-                {"text": "✍️ صياغة وتنسيق", "callback_data": "mode:rewrite"},
-                {"text": "📐 تسعير ومقاولات", "callback_data": "mode:quote"},
-            ],
-            [
-                {"text": "🌐 تغيير اللغة", "callback_data": "toggle_lang"},
-                {"text": "📊 حالة النظام", "callback_data": "status"},
-            ],
-            [
-                {"text": f"👤 الحساب الشخصي (@{OWNER_USERNAME})",
-                 "url": f"https://t.me/{OWNER_USERNAME}"},
-            ],
-            [
-                {"text": f"📢 القناة الرسمية (@{CHANNEL_USERNAME})",
-                 "url": f"https://t.me/{CHANNEL_USERNAME}"},
-            ],
-        ]
-    }
+def main_keyboard(chat_id: int) -> dict:
+    with STATE_LOCK:
+        lang = USER_LANG.get(chat_id, "ar")
+        active = USER_MODES.get(chat_id, "ai")
+
+    def mode_button(key: str) -> dict:
+        title = MODES[key][0]
+        # style: primary = أزرق، success = أخضر، بدونه = شفاف
+        if key == active:
+            return {"text": f"✓ {title}", "callback_data": f"mode:{key}", "style": "success"}
+        return {"text": title, "callback_data": f"mode:{key}", "style": "primary"}
+
+    rows = []
+
+    # أزرار web_app مسموحة في المحادثات الخاصة فقط
+    if WEBAPP_URL.startswith("https://") and chat_id > 0:
+        rows.append([
+            {"text": "✨ الواجهة الزجاجية ✨",
+             "web_app": {"url": f"{WEBAPP_URL}/app?mode={active}&lang={lang}"}},
+        ])
+
+    keys = list(MODES)
+    rows += [[mode_button(k) for k in keys[i:i + 2]] for i in range(0, len(keys), 2)]
+    rows += [
+        [
+            {"text": "🌐 تغيير اللغة", "callback_data": "toggle_lang"},
+            {"text": "📊 حالة النظام", "callback_data": "status"},
+        ],
+        [
+            {"text": f"👤 الحساب الشخصي (@{OWNER_USERNAME})",
+             "url": f"https://t.me/{OWNER_USERNAME}"},
+        ],
+        [
+            {"text": f"📢 القناة الرسمية (@{CHANNEL_USERNAME})",
+             "url": f"https://t.me/{CHANNEL_USERNAME}"},
+        ],
+    ]
+
+    return {"inline_keyboard": rows}
 
 
 def banner_text(chat_id: int) -> str:
@@ -390,7 +407,7 @@ def handle_update(update: dict) -> None:
                             "chat_id": chat_id,
                             "message_id": msg_id,
                             "text": f"{banner_text(chat_id)}\n\n✅ {hint}",
-                            "reply_markup": main_keyboard(),
+                            "reply_markup": main_keyboard(chat_id),
                         },
                     )
 
@@ -423,7 +440,7 @@ def handle_update(update: dict) -> None:
                         "chat_id": chat_id,
                         "message_id": msg_id,
                         "text": banner_text(chat_id),
-                        "reply_markup": main_keyboard(),
+                        "reply_markup": main_keyboard(chat_id),
                     },
                 )
 
@@ -486,7 +503,7 @@ def handle_update(update: dict) -> None:
                 {
                     "chat_id": chat_id,
                     "text": banner_text(chat_id),
-                    "reply_markup": main_keyboard(),
+                    "reply_markup": main_keyboard(chat_id),
                 },
             )
             return
@@ -502,7 +519,7 @@ def handle_update(update: dict) -> None:
                         f"• القناة: @{CHANNEL_USERNAME}\n"
                         "• المطور: مصطفى ابن البصرة"
                     ),
-                    "reply_markup": main_keyboard(),
+                    "reply_markup": main_keyboard(chat_id),
                 },
             )
             return
@@ -530,7 +547,7 @@ def handle_update(update: dict) -> None:
                         f"⚠️ يرجى الاشتراك في القناة "
                         f"@{CHANNEL_USERNAME} أولاً ثم أعد المحاولة."
                     ),
-                    "reply_markup": main_keyboard(),
+                    "reply_markup": main_keyboard(chat_id),
                 },
             )
             return
@@ -557,7 +574,7 @@ def handle_update(update: dict) -> None:
                     }
 
                     if i == 0:
-                        payload["reply_markup"] = main_keyboard()
+                        payload["reply_markup"] = main_keyboard(chat_id)
 
                     result = tg_call("sendMessage", payload)
 
@@ -605,10 +622,70 @@ def setup_webhook() -> None:
     log(f"setWebhook -> {target} | result={res}")
 
 
+def verify_init_data(init_data: str):
+    """يتحقق من توقيع تيليجرام ويرجع user_id، أو None إذا كان غير صالح."""
+    try:
+        fields = dict(parse_qsl(init_data, keep_blank_values=True))
+        received = fields.pop("hash", "")
+        check = "\n".join(f"{k}={v}" for k, v in sorted(fields.items()))
+        secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+        expected = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+
+        if not hmac.compare_digest(expected.encode(), received.encode()):
+            return None
+
+        if time.time() - int(fields["auth_date"]) > 86400:
+            return None
+
+        return int(json.loads(fields["user"])["id"])
+
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def apply_selection(user_id: int, mode_key, lang) -> None:
+    with STATE_LOCK:
+        if lang in ("ar", "en"):
+            cache_set(USER_LANG, user_id, lang)
+        if mode_key in MODES:
+            cache_set(USER_MODES, user_id, mode_key)
+
+    if mode_key in MODES:
+        tg_call(
+            "sendMessage",
+            {
+                "chat_id": user_id,
+                "text": f"{banner_text(user_id)}\n\n✅ {MODES[mode_key][1]}",
+                "reply_markup": main_keyboard(user_id),
+            },
+        )
+
+
+def webapp_page() -> bytes:
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "webapp.html")
+    config = json.dumps(
+        {"owner": OWNER_USERNAME, "channel": CHANNEL_USERNAME}
+    ).replace("<", "\\u003c")
+
+    with open(path, encoding="utf-8") as f:
+        return f.read().replace("__CONFIG__", config).encode("utf-8")
+
+
 class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
-        if self.path in ("/", "/health"):
+        path = self.path.split("?", 1)[0]
+
+        if path in ("/", "/app"):
+            body = webapp_page()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if path == "/health":
             self.send_response(200)
             self.send_header(
                 "Content-Type",
@@ -621,7 +698,41 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(404)
         self.end_headers()
 
+    def handle_select(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+
+            if not 0 < length <= 8192:
+                raise ValueError("bad length")
+
+            data = json.loads(self.rfile.read(length).decode("utf-8"))
+            user_id = verify_init_data(data.get("initData", ""))
+
+        except (ValueError, AttributeError, TypeError):
+            self.send_response(400)
+            self.end_headers()
+            return
+
+        if user_id is None:
+            self.send_response(403)
+            self.end_headers()
+            return
+
+        self.send_response(204)
+        self.end_headers()
+
+        mode_key = data.get("mode")
+        threading.Thread(
+            target=apply_selection,
+            args=(user_id, mode_key if isinstance(mode_key, str) else None, data.get("lang")),
+            daemon=True
+        ).start()
+
     def do_POST(self):
+        if self.path == "/api/select":
+            self.handle_select()
+            return
+
         if self.path != "/webhook":
             self.send_response(404)
             self.end_headers()
