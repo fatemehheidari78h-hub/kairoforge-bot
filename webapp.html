@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>KairoForge</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@400;500;700;800&display=swap" rel="stylesheet">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  body {
+    font-family: Tajawal, system-ui, sans-serif;
+    color: #f4f3ff;
+    background: #0b0a1f;
+    min-height: 100vh;
+    padding: 24px 16px calc(24px + env(safe-area-inset-bottom));
+    overflow-x: hidden;
+  }
+  .orb { position: fixed; border-radius: 50%; filter: blur(70px); opacity: .6; z-index: -1; animation: float 14s ease-in-out infinite alternate; }
+  .o1 { width: 300px; height: 300px; background: #7c3aed; top: -80px; right: -90px; }
+  .o2 { width: 280px; height: 280px; background: #06b6d4; top: 38%; left: -130px; animation-delay: -5s; }
+  .o3 { width: 300px; height: 300px; background: #ec4899; bottom: -120px; right: -60px; animation-delay: -9s; }
+  @keyframes float { to { transform: translate(30px, 40px) scale(1.12); } }
+
+  main { max-width: 460px; margin: 0 auto; }
+  header { text-align: center; margin-bottom: 22px; }
+  h1 {
+    font-size: 30px; font-weight: 800; letter-spacing: 1px; direction: ltr;
+    background: linear-gradient(90deg, #a5f3fc, #c4b5fd, #f9a8d4);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  header p { color: #b9b6dc; margin-top: 2px; font-size: 15px; }
+
+  .glass {
+    background: linear-gradient(145deg, rgba(255,255,255,.13), rgba(255,255,255,.04));
+    border: 1px solid rgba(255,255,255,.16);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.22), 0 10px 30px rgba(0,0,0,.28);
+    backdrop-filter: blur(18px) saturate(160%);
+    -webkit-backdrop-filter: blur(18px) saturate(160%);
+  }
+  button { font: inherit; color: inherit; cursor: pointer; transition: transform .15s, border-color .25s, box-shadow .25s; }
+  button:active { transform: scale(.95); }
+  button:focus-visible { outline: 2px solid #a5f3fc; outline-offset: 2px; }
+
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .tile { position: relative; border-radius: 22px; padding: 18px 12px 16px; text-align: center; }
+  .icon {
+    width: 54px; height: 54px; margin: 0 auto 10px; border-radius: 18px;
+    display: grid; place-items: center;
+    background: linear-gradient(135deg, var(--a), var(--b));
+    box-shadow: 0 8px 22px -4px var(--a), inset 0 1px 0 rgba(255,255,255,.5);
+  }
+  .icon svg { width: 28px; height: 28px; fill: none; stroke: #fff; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+  .tile b { display: block; font-size: 16px; font-weight: 700; }
+  .tile small { display: block; color: #b9b6dc; font-size: 12.5px; margin-top: 3px; }
+  .tile.on { border-color: var(--a); box-shadow: 0 0 0 1px var(--a), 0 0 30px -4px var(--a), inset 0 1px 0 rgba(255,255,255,.3); }
+  .tile.on::after {
+    content: "✓"; position: absolute; top: 10px; left: 10px; width: 22px; height: 22px;
+    border-radius: 50%; background: var(--a); color: #0b0a1f; font-weight: 800; font-size: 13px; line-height: 22px;
+  }
+
+  .row { display: flex; gap: 10px; margin-top: 12px; }
+  .pill { flex: 1; border-radius: 18px; padding: 13px 10px; font-weight: 700; font-size: 14px; }
+  .pill span { display: block; direction: ltr; color: #a5f3fc; font-weight: 500; font-size: 12.5px; }
+
+  #toast {
+    position: fixed; left: 16px; right: 16px; bottom: 20px; max-width: 420px; margin: auto;
+    border-radius: 16px; padding: 13px; text-align: center; font-weight: 700;
+    background: rgba(30,27,60,.8); opacity: 0; transform: translateY(16px); pointer-events: none; transition: .3s;
+  }
+  #toast.show { opacity: 1; transform: none; }
+  @media (prefers-reduced-motion: reduce) { .orb { animation: none; } }
+</style>
+</head>
+<body>
+<div class="orb o1"></div><div class="orb o2"></div><div class="orb o3"></div>
+<main>
+  <header>
+    <h1>✦ KAIROFORGE ✦</h1>
+    <p id="subtitle"></p>
+  </header>
+  <section class="grid" id="grid"></section>
+  <div class="row">
+    <button class="pill glass" id="lang"></button>
+  </div>
+  <div class="row">
+    <button class="pill glass" data-user="owner"></button>
+    <button class="pill glass" data-user="channel"></button>
+  </div>
+</main>
+<div id="toast" class="glass" role="status"></div>
+
+<script>
+const CONFIG = __CONFIG__;
+const tg = window.Telegram && window.Telegram.WebApp;
+const params = new URLSearchParams(location.search);
+let mode = params.get("mode") || "ai";
+let lang = params.get("lang") || "ar";
+
+const MODES = [
+  { key: "ai", a: "#8b5cf6", b: "#4f46e5", ar: ["مساعد عام", "اسأل أي شيء"], en: ["Assistant", "Ask anything"],
+    icon: '<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 16v4M17 18h4"/>' },
+  { key: "solve", a: "#22d3ee", b: "#2563eb", ar: ["حل مسائل", "رياضيات ومنطق"], en: ["Solver", "Math and logic"],
+    icon: '<rect x="5" y="3" width="14" height="18" rx="3"/><path d="M8.5 7.5h7M9 12h.01M12 12h.01M15 12h.01M9 16h.01M12 16h.01M15 16h.01"/>' },
+  { key: "decode", a: "#34d399", b: "#0d9488", ar: ["أدوات فك/أمان", "فحص وتحليل"], en: ["Security", "Decode and check"],
+    icon: '<path d="M12 3l7 3v5c0 5-3 8.5-7 10-4-1.5-7-5-7-10V6z"/><path d="M9 12l2 2 4-4"/>' },
+  { key: "code", a: "#f472b6", b: "#c026d3", ar: ["هندسة وأكواد", "Python · PHP · JS"], en: ["Code", "Python · PHP · JS"],
+    icon: '<path d="M8 8l-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14"/>' },
+  { key: "rewrite", a: "#fbbf24", b: "#ea580c", ar: ["صياغة وتنسيق", "تلخيص وترتيب"], en: ["Writing", "Rewrite and tidy"],
+    icon: '<path d="M4 20l4-1L19 8a2.1 2.1 0 00-3-3L5 16z"/><path d="M14 7l3 3"/>' },
+  { key: "quote", a: "#fb7185", b: "#e11d48", ar: ["تسعير ومقاولات", "تكاليف ومواد"], en: ["Quotes", "Costs and materials"],
+    icon: '<path d="M4 20V5l15 15z"/><path d="M8 16v-3l3 3zM4 9h2M4 13h2"/>' },
+];
+const TEXT = {
+  ar: { subtitle: "اختر القسم الذي تريده", lang: "🌐 English", owner: "الحساب الشخصي", channel: "القناة الرسمية",
+        done: "تم التفعيل ✓", preview: "افتحها من داخل تيليجرام لتفعيل القسم", failed: "تعذر الاتصال، حاول مرة ثانية" },
+  en: { subtitle: "Pick a section", lang: "🌐 العربية", owner: "Developer", channel: "Official channel",
+        done: "Activated ✓", preview: "Open inside Telegram to activate", failed: "Could not connect, try again" },
+};
+
+const $ = (s) => document.querySelector(s);
+let toastTimer;
+function toast(message) {
+  $("#toast").textContent = message;
+  $("#toast").classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $("#toast").classList.remove("show"), 2200);
+}
+
+function render() {
+  const t = TEXT[lang] || TEXT.ar;
+  document.documentElement.lang = lang;
+  document.documentElement.dir = lang === "en" ? "ltr" : "rtl";
+  $("#subtitle").textContent = t.subtitle;
+  $("#lang").textContent = t.lang;
+  $("#grid").innerHTML = MODES.map((m) => {
+    const [title, hint] = m[lang] || m.ar;
+    return `<button class="tile glass ${m.key === mode ? "on" : ""}" data-mode="${m.key}" aria-pressed="${m.key === mode}" style="--a:${m.a};--b:${m.b}">
+      <div class="icon"><svg viewBox="0 0 24 24">${m.icon}</svg></div><b>${title}</b><small>${hint}</small></button>`;
+  }).join("");
+  document.querySelectorAll("[data-user]").forEach((el) => {
+    el.innerHTML = `${t[el.dataset.user]}<span>@${CONFIG[el.dataset.user]}</span>`;
+  });
+}
+
+async function send(change) {
+  if (!tg || !tg.initData) return toast(TEXT[lang].preview);
+  try {
+    const res = await fetch("/api/select", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ initData: tg.initData, ...change }),
+    });
+    if (!res.ok) throw new Error(res.status);
+    if (change.mode) {
+      toast(TEXT[lang].done);
+      setTimeout(() => tg.close(), 800);
+    }
+  } catch {
+    toast(TEXT[lang].failed);
+  }
+}
+
+document.addEventListener("click", (event) => {
+  const el = event.target.closest("button");
+  if (!el) return;
+  tg?.HapticFeedback?.impactOccurred("light");
+  if (el.dataset.mode) {
+    mode = el.dataset.mode;
+    render();
+    send({ mode });
+  } else if (el.id === "lang") {
+    lang = lang === "ar" ? "en" : "ar";
+    render();
+    send({ lang });
+  } else if (el.dataset.user) {
+    const url = `https://t.me/${CONFIG[el.dataset.user]}`;
+    tg?.initData ? tg.openTelegramLink(url) : window.open(url, "_blank");
+  }
+});
+
+if (tg) {
+  tg.ready();
+  tg.expand();
+  if (tg.isVersionAtLeast("6.1")) {
+    tg.setHeaderColor("#0b0a1f");
+    tg.setBackgroundColor("#0b0a1f");
+  }
+}
+render();
+</script>
+</body>
+</html>
