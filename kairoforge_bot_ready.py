@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import threading
@@ -46,7 +47,16 @@ MODES = {
     "code": ("💻 هندسة وأكواد", "أرسل الكود أو وصف السكربت (Python / PHP / JS) للمراجعة أو البناء."),
     "rewrite": ("✍️ صياغة وتنسيق", "أرسل النص لإعادة صياغته أو تلخيصه أو ترتيبه باحتراف."),
     "quote": ("📐 تسعير ومقاولات", "أرسل تفاصيل المشروع أو القياسات لحساب التكاليف والمواد."),
+    "decor": ("✨ زخرفة الأسماء", "أرسل الاسم بالعربي وسأزخرفه لك، ثم اضغط على أي شكل لنسخه."),
 }
+
+START_BUTTON = "▶️ بدء التشغيل"
+DECOR_BUTTON = "✨ زخرفة الأسماء"
+MAX_NAME_LENGTH = 30
+
+# الحروف التي تتصل بالحرف الذي بعدها، وهي وحدها التي تقبل التطويل
+JOINING_LETTERS = set("ئبتثجحخسشصضطظعغفقكلمنهيپچڤگکی")
+ARABIC_MARKS = set("\u064b\u064c\u064d\u064e\u064f\u0650\u0651\u0652\u0670\u0640")
 
 MODEL_FALLBACKS = [
     GEMINI_MODEL,
@@ -105,6 +115,89 @@ def tg_call(method: str, payload: dict) -> dict:
         return {"ok": False, "error": str(e)}
 
 
+def is_arabic_letter(ch: str) -> bool:
+    return "\u0621" <= ch <= "\u064a" or "\u0671" <= ch <= "\u06d3"
+
+
+def stretch(name: str, filler: str) -> str:
+    out = []
+    for i, ch in enumerate(name):
+        out.append(ch)
+        nxt = name[i + 1] if i + 1 < len(name) else ""
+        # لا نفصل اللام عن الألف حتى يبقى شكل "لا" سليماً
+        if (ch in JOINING_LETTERS and nxt and is_arabic_letter(nxt)
+                and nxt != "ء" and not (ch == "ل" and nxt in "اأإآ")):
+            out.append(filler)
+    return "".join(out)
+
+
+def add_marks(name: str, marks: str) -> str:
+    out = []
+    count = 0
+    for ch in name:
+        out.append(ch)
+        if is_arabic_letter(ch):
+            out.append(marks[count % len(marks)])
+            count += 1
+    return "".join(out)
+
+
+def decorate_name(name: str) -> list:
+    name = "".join(ch for ch in name if ch not in ARABIC_MARKS)
+    long_name = stretch(name, "ـ")
+    return [
+        long_name,
+        stretch(name, "ــــ"),
+        add_marks(name, "\u064e\u064f\u0650"),
+        add_marks(long_name, "\u0651\u064e"),
+        f"『 {long_name} 』",
+        f"꧁༺ {name} ༻꧂",
+        f"★彡 {long_name} 彡★",
+        f"༄ {add_marks(name, chr(0x064f))} ༄",
+        f"•°¯`•• {long_name} ••´¯°•",
+        f"♛ {name} ♛",
+        f"﴾ {add_marks(long_name, chr(0x0650))} ﴿",
+        f"ꔷ͜ꔷ {stretch(name, 'ـ۪۫')} ꔷ͜ꔷ",
+    ]
+
+
+def send_decorated_name(chat_id: int, name: str) -> None:
+    if (len(name) > MAX_NAME_LENGTH or "\n" in name
+            or not any(is_arabic_letter(ch) for ch in name)):
+        tg_call(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": f"✍️ أرسل اسماً بالعربي لا يزيد على {MAX_NAME_LENGTH} حرفاً.",
+                "reply_markup": reply_keyboard(),
+            },
+        )
+        return
+
+    lines = "\n\n".join(
+        f"<code>{html.escape(style)}</code>" for style in decorate_name(name)
+    )
+
+    tg_call(
+        "sendMessage",
+        {
+            "chat_id": chat_id,
+            "text": f"✨ اضغط على أي شكل لنسخه:\n\n{lines}",
+            "parse_mode": "HTML",
+            "reply_markup": reply_keyboard(),
+        },
+    )
+
+
+def reply_keyboard() -> dict:
+    # لوحة ثابتة تبقى أسفل المحادثة
+    return {
+        "keyboard": [[{"text": START_BUTTON}, {"text": DECOR_BUTTON}]],
+        "resize_keyboard": True,
+        "is_persistent": True,
+    }
+
+
 def main_keyboard() -> dict:
     return {
         "inline_keyboard": [
@@ -119,6 +212,9 @@ def main_keyboard() -> dict:
             [
                 {"text": "✍️ صياغة وتنسيق", "callback_data": "mode:rewrite"},
                 {"text": "📐 تسعير ومقاولات", "callback_data": "mode:quote"},
+            ],
+            [
+                {"text": "✨ زخرفة الأسماء", "callback_data": "mode:decor"},
             ],
             [
                 {"text": "🌐 تغيير اللغة", "callback_data": "toggle_lang"},
@@ -480,7 +576,19 @@ def handle_update(update: dict) -> None:
 
         command = text.split()[0].split("@")[0].lower()
 
-        if command in ("/start", "/menu"):
+        if command in ("/start", "/menu") or text == START_BUTTON:
+            # كل بدء تشغيل يرجع للوضع العام
+            with STATE_LOCK:
+                cache_set(USER_MODES, chat_id, "ai")
+
+            tg_call(
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": "✅ بدأ التشغيل",
+                    "reply_markup": reply_keyboard(),
+                },
+            )
             tg_call(
                 "sendMessage",
                 {
@@ -521,6 +629,22 @@ def handle_update(update: dict) -> None:
             )
             return
 
+        wants_decor = command == "/decor" or text == DECOR_BUTTON
+
+        if wants_decor:
+            with STATE_LOCK:
+                cache_set(USER_MODES, chat_id, "decor")
+
+            tg_call(
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": f"{DECOR_BUTTON}\n{MODES['decor'][1]}",
+                    "reply_markup": reply_keyboard(),
+                },
+            )
+            return
+
         if not is_channel_member(user_id):
             tg_call(
                 "sendMessage",
@@ -533,6 +657,13 @@ def handle_update(update: dict) -> None:
                     "reply_markup": main_keyboard(),
                 },
             )
+            return
+
+        with STATE_LOCK:
+            mode_key = USER_MODES.get(chat_id, "ai")
+
+        if mode_key == "decor":
+            send_decorated_name(chat_id, text)
             return
 
         tg_call(
@@ -580,6 +711,22 @@ def handle_update(update: dict) -> None:
 
     except Exception as e:
         log(f"handle_update exception: {e}")
+
+
+def setup_commands() -> None:
+    # زر القائمة بجانب خانة الكتابة، ويظهر فيه أمر بدء التشغيل دائماً
+    tg_call(
+        "setMyCommands",
+        {
+            "commands": [
+                {"command": "start", "description": "▶️ بدء التشغيل"},
+                {"command": "decor", "description": "✨ زخرفة الأسماء"},
+                {"command": "clear", "description": "🧹 مسح المحادثة"},
+                {"command": "about", "description": "👤 معلومات البوت"},
+            ]
+        },
+    )
+    tg_call("setChatMenuButton", {"menu_button": {"type": "commands"}})
 
 
 def setup_webhook() -> None:
@@ -699,6 +846,11 @@ def main() -> None:
         f"Starting KairoForge Bot on 0.0.0.0:{PORT} "
         f"| model={GEMINI_MODEL}"
     )
+
+    threading.Thread(
+        target=setup_commands,
+        daemon=True
+    ).start()
 
     threading.Thread(
         target=setup_webhook,
