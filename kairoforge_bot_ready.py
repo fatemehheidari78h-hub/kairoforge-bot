@@ -41,6 +41,7 @@ USER_LANG = OrderedDict()
 USER_HISTORY = OrderedDict()
 SEEN_UPDATES = OrderedDict()
 USER_LOCKS = {}
+MODEL_COOLDOWN = {}  # النموذج المزدحم -> متى نعود لتجربته أولاً
 MAX_CACHE = 2000
 
 MAX_NAME_LENGTH = 30
@@ -519,7 +520,7 @@ def ask_gemini(payload: dict, model: str):
         # المفتاح في الترويسة حتى لا يظهر داخل رسائل الأخطاء
         headers={"x-goog-api-key": GEMINI_API_KEY},
         json=payload,
-        timeout=120,
+        timeout=45,
     )
 
 
@@ -550,19 +551,19 @@ def _call_gemini(chat_id: int, prompt: str, attachment: dict = None) -> str:
         "contents": history[-6:] + [{"role": "user", "parts": parts}],
         "generationConfig": {"maxOutputTokens": 16384},
     }
-    # تنفيذ الكود يجعل الحسابات دقيقة
-    if mode_key in ("ai", "math", "physics", "quote"):
-        payload["tools"] = [{"code_execution": {}}]
 
-    for model in dict.fromkeys(m for m in MODEL_FALLBACKS if m):
+    models = list(dict.fromkeys(m for m in MODEL_FALLBACKS if m))
+    # النماذج المزدحمة مؤخراً تُجرَّب أخيراً حتى لا ينتظر المستخدم
+    models.sort(key=lambda m: MODEL_COOLDOWN.get(m, 0) > time.time())
+
+    for model in models:
         try:
             r = ask_gemini(payload, model)
-            if r.status_code == 400 and "tools" in payload:
-                payload.pop("tools")
-                r = ask_gemini(payload, model)
 
             if r.status_code != 200:
                 log(f"Gemini error [{model}] -> HTTP {r.status_code}: {r.text[:240]}")
+                if r.status_code in (429, 500, 503):
+                    MODEL_COOLDOWN[model] = time.time() + 300
                 if r.status_code in (401, 403):
                     break
                 continue
@@ -586,6 +587,7 @@ def _call_gemini(chat_id: int, prompt: str, attachment: dict = None) -> str:
             log(f"Gemini empty response [{model}]")
 
         except (requests.RequestException, ValueError) as e:
+            MODEL_COOLDOWN[model] = time.time() + 300
             log(f"Gemini connection error [{model}] -> {e}")
 
     return TEXT[lang]["ai_error"]
