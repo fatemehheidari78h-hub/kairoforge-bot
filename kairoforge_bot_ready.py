@@ -3,10 +3,15 @@ import html
 import json
 import os
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 import requests
 
 # ==============================================================================
@@ -28,6 +33,17 @@ OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else None
 MAX_CONCURRENT_AI = int(os.getenv("MAX_CONCURRENT_AI", "4"))
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
 MAX_FILE_BYTES = 10 * 1024 * 1024
+
+# التحميل من تيك توك وانستغرام
+INSTAGRAM_SESSIONID = os.getenv("INSTAGRAM_SESSIONID", "").strip()
+MAX_UPLOAD_MB = 49  # حد تيليجرام للبوتات 50 ميغابايت
+MAX_MEDIA_ITEMS = 10
+DOWNLOAD_TIMEOUT = 150
+DOWNLOAD_PREFIX = "kairoforge-dl-"
+DOWNLOAD_SEMAPHORE = threading.BoundedSemaphore(2)
+MEDIA_HOSTS = ("tiktok.com", "instagram.com")
+VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".webm")
+PHOTO_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN or TELEGRAM_BOT_TOKEN is required")
@@ -75,6 +91,10 @@ MODES = {
     "decode": {
         "ar": ("🔓 الفك والأمان", "أرسل النص أو الشيفرة أو الرابط لتحليله أو فك ترميزه."),
         "en": ("🔓 Decode & Security", "Send text, code or a link to analyze or decode."),
+    },
+    "download": {
+        "ar": ("📥 تحميل ستوريات وفيديو", "أرسل رابط منشور أو ستوري من تيك توك أو انستغرام."),
+        "en": ("📥 Story & Video Download", "Send a TikTok or Instagram post or story link."),
     },
     "decor": {
         "ar": ("✨ زخرفة الأسماء", "أرسل اسماً بالعربي أو الإنجليزي، ثم اضغط على أي شكل لنسخه."),
@@ -129,6 +149,11 @@ TEXT = {
         "cmd_lang": "🌐 تغيير اللغة",
         "cmd_clear": "🧹 مسح المحادثة",
         "cmd_about": "👤 معلومات البوت",
+        "cmd_download": "📥 تحميل ستوريات وفيديو",
+        "dl_wait": "⏳ جاري التحميل...",
+        "dl_bad_link": "⚠️ أرسل رابطاً من تيك توك أو انستغرام.",
+        "dl_fail": "❌ تعذر التحميل. تأكد أن الرابط صحيح والحساب عام، وأن حجم الفيديو أقل من 50 ميغابايت.",
+        "dl_no_story": "⚠️ تحميل ستوريات انستغرام غير مفعّل حالياً.",
     },
     "en": {
         "start": "▶️ Start",
@@ -176,11 +201,16 @@ TEXT = {
         "cmd_lang": "🌐 Change language",
         "cmd_clear": "🧹 Clear chat",
         "cmd_about": "👤 About the bot",
+        "cmd_download": "📥 Download stories & videos",
+        "dl_wait": "⏳ Downloading...",
+        "dl_bad_link": "⚠️ Send a TikTok or Instagram link.",
+        "dl_fail": "❌ Download failed. Check that the link is correct, the account is public and the video is under 50 MB.",
+        "dl_no_story": "⚠️ Instagram story downloads are not enabled yet.",
     },
 }
 
 DEFAULT_LANG = "ar"
-COMMAND_NAMES = ("start", "menu", "decor", "lang", "clear", "about")
+COMMAND_NAMES = ("start", "menu", "download", "decor", "lang", "clear", "about")
 
 # الحروف التي تتصل بالحرف الذي بعدها، وهي وحدها التي تقبل التطويل
 JOINING_LETTERS = set("ئبتثجحخسشصضطظعغفقكلمنهيپچڤگکی")
@@ -408,6 +438,7 @@ def reply_keyboard(lang: str) -> dict:
     return {
         "keyboard": [
             [button(t["start"], style="success"), button(t["menu"], style="primary")],
+            [button(MODES["download"][lang][0], style="success")],
             [button(MODES["math"][lang][0]), button(MODES["physics"][lang][0])],
             [button(MODES["decor"][lang][0]), button(t["lang"], style="primary")],
         ],
@@ -423,7 +454,7 @@ def main_keyboard(lang: str, active: str = "ai") -> dict:
         return button(MODES[key][lang][0], f"mode:{key}",
                       style="success" if key == active else "primary")
 
-    rows = [[mode_button("ai")]]
+    rows = [[mode_button("ai")], [mode_button("download")]]
     keys = ["math", "physics", "code", "rewrite", "quote", "decode"]
     rows += [[mode_button(k) for k in keys[i:i + 2]] for i in range(0, len(keys), 2)]
     rows += [
@@ -705,6 +736,155 @@ def answer_question(chat_id: int, prompt: str, media: tuple = None) -> None:
         done.set()
 
 
+def find_media_link(text: str):
+    """أول رابط تيك توك أو انستغرام في النص، وإلا None."""
+    for raw in re.findall(r"https?://[^\s<>\"']+", text):
+        try:
+            url = urlsplit(raw)
+            host = (url.hostname or "").lower()
+            if url.username or url.port:
+                continue
+        except ValueError:
+            continue
+        if any(host == h or host.endswith("." + h) for h in MEDIA_HOSTS):
+            return url._replace(scheme="https").geturl()
+    return None
+
+
+def media_files(folder: str) -> list:
+    found = []
+    for root, _, names in os.walk(folder):
+        for name in names:
+            path = os.path.join(root, name)
+            if not name.lower().endswith(VIDEO_EXTS + PHOTO_EXTS):
+                continue
+            # بعض المواقع ترجع ملفاً وهمياً من بضعة بايتات بدل الفيديو
+            if os.path.getsize(path) < 1024:
+                os.remove(path)
+                continue
+            found.append(path)
+    return sorted(found)
+
+
+def run_downloader(args: list, work: str) -> None:
+    # كل ما تكتبه الأداة يبقى داخل المجلد المؤقت، ولا تصلها مفاتيح البوت
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": work,
+           "XDG_CACHE_HOME": work, "XDG_CONFIG_HOME": work, "TMPDIR": work}
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", *args], cwd=work, env=env,
+            capture_output=True, text=True, timeout=DOWNLOAD_TIMEOUT,
+        )
+        if result.returncode:
+            # نحذف الروابط حتى لا يبقى أثر لما طلبه المستخدم في السجل
+            error = re.sub(r"https?://\S+", "<url>", result.stderr.strip())[-300:]
+            log(f"{args[0]} failed: {error}")
+    except subprocess.TimeoutExpired:
+        log(f"{args[0]} timed out")
+
+
+def fetch_media(url: str, work: str) -> list:
+    out = os.path.join(work, "out")
+    os.makedirs(out)
+    instagram = urlsplit(url).hostname.endswith("instagram.com")
+
+    cookies = []
+    if instagram and INSTAGRAM_SESSIONID:
+        path = os.path.join(work, "cookies.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("# Netscape HTTP Cookie File\n"
+                    f".instagram.com\tTRUE\t/\tTRUE\t2147483647\tsessionid\t{INSTAGRAM_SESSIONID}\n")
+        cookies = ["--cookies", path]
+
+    ytdlp = [
+        "yt_dlp", "--ignore-config", "--no-cache-dir", "--quiet", "--no-part",
+        "--playlist-end", str(MAX_MEDIA_ITEMS),
+        "--max-filesize", f"{MAX_UPLOAD_MB}M",
+        # ملف واحد جاهز بالصوت، و H.264 أولاً حتى يشتغل داخل تيليجرام
+        # تيك توك يرجع ملفاً وهمياً للصيغ المنتهية بـ -1 لذلك نفضّل -0
+        "-f", "b[vcodec^=h264][format_id$=-0]/b[vcodec^=h264]/b[vcodec^=avc]/b",
+        "-o", os.path.join(out, "%(autonumber)03d.%(ext)s"),
+        *cookies, "--", url,
+    ]
+    gallery = [
+        "gallery_dl", "--config-ignore", "-o", "downloader.part=false",
+        "--range", f"1-{MAX_MEDIA_ITEMS}",
+        "--filesize-max", f"{MAX_UPLOAD_MB}M",
+        "-D", out, *cookies, "--", url,
+    ]
+
+    # انستغرام مع جلسة: gallery-dl يجلب الصور والفيديو والستوريات
+    order = [gallery, ytdlp] if cookies else [ytdlp, gallery]
+    for args in order:
+        run_downloader(args, work)
+        files = media_files(out)
+        if files:
+            return files[:MAX_MEDIA_ITEMS]
+    return []
+
+
+def upload_media(chat_id: int, path: str) -> bool:
+    if os.path.getsize(path) > MAX_UPLOAD_MB * 1024 * 1024:
+        return False
+    ext = os.path.splitext(path)[1].lower()
+    if ext in VIDEO_EXTS:
+        attempts = [("sendVideo", "video"), ("sendDocument", "document")]
+    else:
+        attempts = [("sendPhoto", "photo"), ("sendDocument", "document")]
+
+    for method, field in attempts:
+        try:
+            with open(path, "rb") as f:
+                r = requests.post(
+                    f"{TELEGRAM_API}/{method}",
+                    data={"chat_id": chat_id},
+                    files={field: (f"kairoforge{ext}", f)},
+                    timeout=180,
+                )
+            if r.json().get("ok"):
+                return True
+            log(f"Upload rejected by {method}: HTTP {r.status_code}")
+        except (requests.RequestException, ValueError) as e:
+            log(f"Upload failed on {method}: {type(e).__name__}")
+    return False
+
+
+def download_media(chat_id: int, url: str) -> None:
+    lang = get_lang(chat_id)
+    t = TEXT[lang]
+    parts = urlsplit(url)
+    if (parts.hostname.endswith("instagram.com") and parts.path.startswith("/stories/")
+            and not INSTAGRAM_SESSIONID):
+        send(chat_id, t["dl_no_story"], reply_keyboard(lang))
+        return
+
+    status = send(chat_id, t["dl_wait"]).get("result", {}).get("message_id")
+    try:
+        # المجلد المؤقت يُحذف بكل ما فيه فور الخروج من هذا المقطع، حتى عند الخطأ
+        with DOWNLOAD_SEMAPHORE, tempfile.TemporaryDirectory(prefix=DOWNLOAD_PREFIX) as work:
+            sent = 0
+            for path in fetch_media(url, work):
+                tg_call("sendChatAction", {"chat_id": chat_id, "action": "upload_video"})
+                sent += upload_media(chat_id, path)
+                os.remove(path)
+        if not sent:
+            send(chat_id, t["dl_fail"], reply_keyboard(lang))
+    except Exception as e:
+        log(f"Download exception: {type(e).__name__}")
+        send(chat_id, t["dl_fail"], reply_keyboard(lang))
+    finally:
+        if status:
+            tg_call("deleteMessage", {"chat_id": chat_id, "message_id": status})
+
+
+def remove_leftover_downloads() -> None:
+    # إذا توقف البوت أثناء تحميل، ننظف البقايا عند التشغيل التالي
+    base = tempfile.gettempdir()
+    for name in os.listdir(base):
+        if name.startswith(DOWNLOAD_PREFIX):
+            shutil.rmtree(os.path.join(base, name), ignore_errors=True)
+
+
 def toggle_language(chat_id: int) -> str:
     lang = "en" if get_lang(chat_id) == "ar" else "ar"
     set_lang(chat_id, lang)
@@ -793,6 +973,7 @@ def button_action(text: str):
             MODES["math"][lang][0]: "math",
             MODES["physics"][lang][0]: "physics",
             MODES["decor"][lang][0]: "decor",
+            MODES["download"][lang][0]: "download",
         }
         if text in actions:
             return actions[text], lang
@@ -819,7 +1000,9 @@ def handle_message(msg: dict, update_id) -> None:
     if not chat_id or not (text or media or (private and (msg.get("voice") or msg.get("document")))):
         return
 
-    log(f"Incoming update_id={update_id} chat={chat_id} text={text[:40]!r}")
+    link = find_media_link(text)
+    preview = "<media link>" if link else text[:40]
+    log(f"Incoming update_id={update_id} chat={chat_id} text={preview!r}")
 
     command = ""
     if msg.get("text"):
@@ -864,11 +1047,22 @@ def handle_message(msg: dict, update_id) -> None:
         clear_history(chat_id)
         return
 
-    mode = "decor" if command == "/decor" else action if action in MODES else None
+    commands = {"/decor": "decor", "/download": "download"}
+    mode = commands.get(command) or (action if action in MODES else None)
     if mode:
         set_mode(chat_id, mode)
         title, hint = MODES[mode][lang]
         send(chat_id, f"<b>{title}</b>\n{hint}", reply_keyboard(lang))
+        return
+
+    # رابط لوحده في الوضع العام يُحمَّل مباشرة دون اختيار القسم
+    current = get_mode(chat_id)
+    bare_link = link and len(text.split()) == 1
+    if not media and (current == "download" or (current == "ai" and bare_link)):
+        if link:
+            download_media(chat_id, link)
+        else:
+            send(chat_id, t["dl_bad_link"], reply_keyboard(lang))
         return
 
     if size > MAX_FILE_BYTES:
@@ -1033,6 +1227,8 @@ def main() -> None:
         f"Starting KairoForge Bot on 0.0.0.0:{PORT} "
         f"| model={GEMINI_MODEL}"
     )
+
+    remove_leftover_downloads()
 
     threading.Thread(
         target=setup_commands,
