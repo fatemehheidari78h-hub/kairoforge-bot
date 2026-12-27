@@ -1,6 +1,8 @@
+import base64
 import html
 import json
 import os
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -24,7 +26,8 @@ OWNER_ID_RAW = os.getenv("OWNER_ID", "").strip()
 OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else None
 
 MAX_CONCURRENT_AI = int(os.getenv("MAX_CONCURRENT_AI", "4"))
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
+MAX_FILE_BYTES = 10 * 1024 * 1024
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN or TELEGRAM_BOT_TOKEN is required")
@@ -38,21 +41,136 @@ USER_LANG = OrderedDict()
 USER_HISTORY = OrderedDict()
 SEEN_UPDATES = OrderedDict()
 USER_LOCKS = {}
+MODEL_COOLDOWN = {}  # النموذج المزدحم -> متى نعود لتجربته أولاً
 MAX_CACHE = 2000
 
+MAX_NAME_LENGTH = 30
+
+# الأقسام: المفتاح -> (الاسم، التلميح) لكل لغة
 MODES = {
-    "ai": ("🤖 مساعد عام", "أرسل سؤالك أو فكرتك وسأجيبك بدقة ووضوح."),
-    "solve": ("🧮 حل مسائل", "أرسل المسألة الرياضية أو البرمجية أو المنطقية خطوة بخطوة."),
-    "decode": ("🔓 أدوات فك/أمان", "أرسل النص أو الشيفرة أو الرابط لفحصه أو تحليله أو فك ترميزه المسموح."),
-    "code": ("💻 هندسة وأكواد", "أرسل الكود أو وصف السكربت (Python / PHP / JS) للمراجعة أو البناء."),
-    "rewrite": ("✍️ صياغة وتنسيق", "أرسل النص لإعادة صياغته أو تلخيصه أو ترتيبه باحتراف."),
-    "quote": ("📐 تسعير ومقاولات", "أرسل تفاصيل المشروع أو القياسات لحساب التكاليف والمواد."),
-    "decor": ("✨ زخرفة الأسماء", "أرسل الاسم بالعربي وسأزخرفه لك، ثم اضغط على أي شكل لنسخه."),
+    "ai": {
+        "ar": ("🤖 المساعد الذكي", "اسألني أي سؤال، وأرسل صورة إن أردت."),
+        "en": ("🤖 Smart Assistant", "Ask me anything. You can send a photo too."),
+    },
+    "math": {
+        "ar": ("🧮 الرياضيات", "أرسل المسألة كتابةً أو صورةً وسأحلها خطوة بخطوة."),
+        "en": ("🧮 Mathematics", "Send the problem as text or a photo and I will solve it step by step."),
+    },
+    "physics": {
+        "ar": ("⚛️ الفيزياء", "أرسل مسألة الفيزياء كتابةً أو صورةً: المعطيات ثم القانون ثم الحل."),
+        "en": ("⚛️ Physics", "Send the physics problem as text or a photo: givens, law, then solution."),
+    },
+    "code": {
+        "ar": ("💻 البرمجة", "أرسل الكود أو وصف البرنامج للمراجعة أو البناء."),
+        "en": ("💻 Programming", "Send code or describe the program you want reviewed or built."),
+    },
+    "rewrite": {
+        "ar": ("✍️ الصياغة والترجمة", "أرسل النص لإعادة صياغته أو تلخيصه أو ترجمته."),
+        "en": ("✍️ Writing & Translation", "Send text to rewrite, summarize or translate."),
+    },
+    "quote": {
+        "ar": ("📐 التسعير والمقاولات", "أرسل تفاصيل المشروع أو القياسات لحساب المواد والتكاليف."),
+        "en": ("📐 Pricing & Construction", "Send project details or measurements to estimate materials and costs."),
+    },
+    "decode": {
+        "ar": ("🔓 الفك والأمان", "أرسل النص أو الشيفرة أو الرابط لتحليله أو فك ترميزه."),
+        "en": ("🔓 Decode & Security", "Send text, code or a link to analyze or decode."),
+    },
+    "decor": {
+        "ar": ("✨ زخرفة الأسماء", "أرسل اسماً بالعربي أو الإنجليزي، ثم اضغط على أي شكل لنسخه."),
+        "en": ("✨ Name Decoration", "Send a name in Arabic or English, then tap any style to copy it."),
+    },
 }
 
-START_BUTTON = "▶️ بدء التشغيل"
-DECOR_BUTTON = "✨ زخرفة الأسماء"
-MAX_NAME_LENGTH = 30
+TEXT = {
+    "ar": {
+        "start": "▶️ بدء التشغيل",
+        "menu": "📋 الأقسام",
+        "lang": "🌐 English",
+        "title": "✦ بوت كايرو فورج ✦",
+        "tagline": "رياضيات • فيزياء • برمجة • زخرفة • أي سؤال",
+        "section": "القسم الحالي",
+        "dev": "المطور",
+        "dev_name": "مصطفى ابن البصرة",
+        "choose": "👇 اختر قسماً أو أرسل سؤالك مباشرة",
+        "started": "✅ بدأ التشغيل",
+        "activated": "تم التفعيل",
+        "lang_set": "✅ صارت اللغة العربية",
+        "status_btn": "📊 حالة البوت",
+        "owner_btn": "👤 المالك",
+        "channel_btn": "📢 القناة",
+        "clear_btn": "🧹 مسح المحادثة",
+        "status": "📊 <b>حالة البوت</b>\n• البوت: ✅ يعمل\n• الذكاء الاصطناعي: {ai}\n• اللغة: العربية",
+        "ai_on": "✅ متصل",
+        "ai_off": "❌ غير مفعّل",
+        "about": "👤 <b>معلومات البوت</b>\n• المالك: @{owner}\n• القناة: @{channel}\n• المطور: {dev}",
+        "cleared": "🧹 تم مسح سجل المحادثة.",
+        "join": "⚠️ اشترك في القناة @{channel} أولاً ثم اضغط «تحققت».",
+        "join_btn": "📢 اشترك بالقناة",
+        "check_btn": "✅ تحققت",
+        "joined": "✅ تم التحقق، أرسل سؤالك.",
+        "not_joined": "لم تشترك بعد",
+        "name_rule": "✍️ أرسل اسماً بالعربي أو الإنجليزي لا يزيد على {max} حرفاً.",
+        "decor_title": "✨ <b>{count} شكلاً — اضغط على أي شكل لنسخه</b>",
+        "no_ai": "⚠️ حل الأسئلة غير مفعّل حالياً. على المالك إضافة مفتاح GEMINI_API_KEY.",
+        "ai_error": "❌ تعذر الحصول على رد الآن. حاول بعد قليل.",
+        "file_big": "⚠️ الملف كبير. الحد الأقصى 10 ميغابايت.",
+        "file_fail": "❌ تعذر تحميل الملف. أرسله مرة ثانية.",
+        "unsupported": "⚠️ أرسل نصاً أو صورة أو ملف PDF.",
+        "photo_prompt": "حل ما في هذه الصورة واشرحه.",
+        "cmd_start": "▶️ بدء التشغيل",
+        "cmd_menu": "📋 الأقسام",
+        "cmd_decor": "✨ زخرفة الأسماء",
+        "cmd_lang": "🌐 تغيير اللغة",
+        "cmd_clear": "🧹 مسح المحادثة",
+        "cmd_about": "👤 معلومات البوت",
+    },
+    "en": {
+        "start": "▶️ Start",
+        "menu": "📋 Sections",
+        "lang": "🌐 العربية",
+        "title": "✦ KairoForge Bot ✦",
+        "tagline": "Math • Physics • Code • Decoration • Any question",
+        "section": "Current section",
+        "dev": "Developer",
+        "dev_name": "Mustafa Ibn Al-Basra",
+        "choose": "👇 Pick a section or just send your question",
+        "started": "✅ Started",
+        "activated": "Activated",
+        "lang_set": "✅ Language set to English",
+        "status_btn": "📊 Bot Status",
+        "owner_btn": "👤 Owner",
+        "channel_btn": "📢 Channel",
+        "clear_btn": "🧹 Clear Chat",
+        "status": "📊 <b>Bot Status</b>\n• Bot: ✅ Running\n• AI: {ai}\n• Language: English",
+        "ai_on": "✅ Connected",
+        "ai_off": "❌ Not enabled",
+        "about": "👤 <b>About this bot</b>\n• Owner: @{owner}\n• Channel: @{channel}\n• Developer: {dev}",
+        "cleared": "🧹 Chat history cleared.",
+        "join": "⚠️ Join the channel @{channel} first, then tap “I joined”.",
+        "join_btn": "📢 Join Channel",
+        "check_btn": "✅ I joined",
+        "joined": "✅ Verified. Send your question.",
+        "not_joined": "You have not joined yet",
+        "name_rule": "✍️ Send a name in Arabic or English, up to {max} characters.",
+        "decor_title": "✨ <b>{count} styles — tap any one to copy it</b>",
+        "no_ai": "⚠️ Question solving is not enabled yet. The owner needs to add GEMINI_API_KEY.",
+        "ai_error": "❌ Could not get an answer right now. Please try again shortly.",
+        "file_big": "⚠️ The file is too large. The limit is 10 MB.",
+        "file_fail": "❌ Could not download the file. Please send it again.",
+        "unsupported": "⚠️ Send text, a photo or a PDF.",
+        "photo_prompt": "Solve and explain what is in this image.",
+        "cmd_start": "▶️ Start",
+        "cmd_menu": "📋 Sections",
+        "cmd_decor": "✨ Name decoration",
+        "cmd_lang": "🌐 Change language",
+        "cmd_clear": "🧹 Clear chat",
+        "cmd_about": "👤 About the bot",
+    },
+}
+
+DEFAULT_LANG = "ar"
+COMMAND_NAMES = ("start", "menu", "decor", "lang", "clear", "about")
 
 # الحروف التي تتصل بالحرف الذي بعدها، وهي وحدها التي تقبل التطويل
 JOINING_LETTERS = set("ئبتثجحخسشصضطظعغفقكلمنهيپچڤگکی")
@@ -60,13 +178,16 @@ ARABIC_MARKS = set("\u064b\u064c\u064d\u064e\u064f\u0650\u0651\u0652\u0670\u0640
 
 MODEL_FALLBACKS = [
     GEMINI_MODEL,
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
 ]
 
 
 def log(msg: str) -> None:
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    if BOT_TOKEN:
+        msg = msg.replace(BOT_TOKEN, "***")
     print(f"[{ts}] {msg}", flush=True)
 
 
@@ -108,11 +229,11 @@ def tg_call(method: str, payload: dict) -> dict:
 
     except requests.RequestException as e:
         log(f"TG request exception on {method}: {e}")
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": "request failed"}
 
     except Exception as e:
         log(f"TG unexpected exception on {method}: {e}")
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": "request failed"}
 
 
 def is_arabic_letter(ch: str) -> bool:
@@ -142,131 +263,211 @@ def add_marks(name: str, marks: str) -> str:
     return "".join(out)
 
 
+ARABIC_FRAMES = [
+    "『 {} 』", "【 {} 】", "《 {} 》", "﴾ {} ﴿", "꧁༺ {} ༻꧂", "꧁ {} ꧂",
+    "★彡 {} 彡★", "༄ {} ༄", "•°¯`•• {} ••´¯°•", "♛ {} ♛", "👑 {} 👑",
+    "❖ {} ❖", "✿ {} ✿", "❀ {} ❀", "➳ {} ➳", "🦅 {} 🦅", "⚔️ {} ⚔️",
+    "🌹 {} 🌹", "◥꧁ {} ꧂◤", "ღ {} ღ", "✦•┈ {} ┈•✦", "▁ ▂ ▄ {} ▄ ▂ ▁",
+    "⫷ {} ⫸", "𓆩 {} 𓆪", "𓂀 {} 𓂀",
+]
+
+
+def latin_map(upper: int, lower: int, holes: dict = None) -> dict:
+    table = {}
+    for i in range(26):
+        table[ord("A") + i] = chr(upper + i)
+        table[ord("a") + i] = chr(lower + i)
+    for letter, fancy in (holes or {}).items():
+        table[ord(letter)] = fancy
+    return table
+
+
+LATIN_FONTS = [
+    latin_map(0x1D400, 0x1D41A),                       # bold
+    latin_map(0x1D468, 0x1D482),                       # bold italic
+    latin_map(0x1D4D0, 0x1D4EA),                       # bold script
+    latin_map(0x1D56C, 0x1D586),                       # bold fraktur
+    latin_map(0x1D504, 0x1D51E, {"C": "ℭ", "H": "ℌ", "I": "ℑ", "R": "ℜ", "Z": "ℨ"}),
+    latin_map(0x1D538, 0x1D552, {"C": "ℂ", "H": "ℍ", "N": "ℕ", "P": "ℙ", "Q": "ℚ", "R": "ℝ", "Z": "ℤ"}),
+    latin_map(0x1D5D4, 0x1D5EE),                       # sans bold
+    latin_map(0x1D63C, 0x1D656),                       # sans bold italic
+    latin_map(0x1D670, 0x1D68A),                       # monospace
+    latin_map(0xFF21, 0xFF41),                         # full width
+    latin_map(0x24B6, 0x24D0),                         # circled
+    latin_map(0x1F130, 0x1F130),                       # squared
+    latin_map(0x1F170, 0x1F170),                       # filled squared
+    str.maketrans("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                  "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ" * 2),
+]
+
+
 def decorate_name(name: str) -> list:
     name = "".join(ch for ch in name if ch not in ARABIC_MARKS)
+
+    if not any(is_arabic_letter(ch) for ch in name):
+        styles = [name.translate(font) for font in LATIN_FONTS]
+        bold_script = name.translate(LATIN_FONTS[2])
+        styles += [frame.format(bold_script) for frame in ARABIC_FRAMES]
+        return styles
+
     long_name = stretch(name, "ـ")
-    return [
+    styles = [
         long_name,
         stretch(name, "ــــ"),
         add_marks(name, "\u064e\u064f\u0650"),
         add_marks(long_name, "\u0651\u064e"),
-        f"『 {long_name} 』",
-        f"꧁༺ {name} ༻꧂",
-        f"★彡 {long_name} 彡★",
-        f"༄ {add_marks(name, chr(0x064f))} ༄",
-        f"•°¯`•• {long_name} ••´¯°•",
-        f"♛ {name} ♛",
-        f"﴾ {add_marks(long_name, chr(0x0650))} ﴿",
-        f"ꔷ͜ꔷ {stretch(name, 'ـ۪۫')} ꔷ͜ꔷ",
+        add_marks(name, "\u0652"),
+        add_marks(name, "\u064b\u064c\u064d"),
+        add_marks(long_name, "\u0670"),
+        stretch(name, "ـ۪۫"),
+        stretch(name, "ـ۫͜"),
+        stretch(name, "ـ͢"),
+        stretch(name, "ـہ"),
+        " ".join(name),
     ]
+    bases = [long_name, add_marks(long_name, "\u0650"), name, add_marks(name, "\u064f")]
+    styles += [frame.format(bases[i % len(bases)]) for i, frame in enumerate(ARABIC_FRAMES)]
+    return styles
 
 
-def send_decorated_name(chat_id: int, name: str) -> None:
-    if (len(name) > MAX_NAME_LENGTH or "\n" in name
-            or not any(is_arabic_letter(ch) for ch in name)):
-        tg_call(
-            "sendMessage",
-            {
-                "chat_id": chat_id,
-                "text": f"✍️ أرسل اسماً بالعربي لا يزيد على {MAX_NAME_LENGTH} حرفاً.",
-                "reply_markup": reply_keyboard(),
-            },
-        )
-        return
+def get_lang(chat_id: int) -> str:
+    with STATE_LOCK:
+        lang = USER_LANG.get(chat_id)
+    if lang:
+        return lang
 
-    lines = "\n\n".join(
-        f"<code>{html.escape(style)}</code>" for style in decorate_name(name)
-    )
+    # بعد إعادة التشغيل نسترجع اللغة من قائمة الأوامر المحفوظة لدى تيليجرام
+    res = tg_call("getMyCommands", {"scope": {"type": "chat", "chat_id": chat_id}})
+    commands = res.get("result") or []
+    lang = DEFAULT_LANG
+    if any(c.get("description") == TEXT["en"]["cmd_start"] for c in commands):
+        lang = "en"
 
-    tg_call(
-        "sendMessage",
-        {
-            "chat_id": chat_id,
-            "text": f"✨ اضغط على أي شكل لنسخه:\n\n{lines}",
-            "parse_mode": "HTML",
-            "reply_markup": reply_keyboard(),
-        },
-    )
+    with STATE_LOCK:
+        cache_set(USER_LANG, chat_id, lang)
+    return lang
 
 
-def reply_keyboard() -> dict:
+def command_list(lang: str) -> list:
+    return [{"command": c, "description": TEXT[lang][f"cmd_{c}"]} for c in COMMAND_NAMES]
+
+
+def set_lang(chat_id: int, lang: str) -> None:
+    with STATE_LOCK:
+        cache_set(USER_LANG, chat_id, lang)
+    # لا نكمل المحادثة السابقة بلغة مختلفة (دون انتظار رد قيد التجهيز)
+    with STATE_LOCK:
+        USER_HISTORY.pop(chat_id, None)
+    tg_call("setMyCommands", {
+        "commands": command_list(lang),
+        "scope": {"type": "chat", "chat_id": chat_id},
+    })
+
+
+def get_mode(chat_id: int) -> str:
+    with STATE_LOCK:
+        return USER_MODES.get(chat_id, "ai")
+
+
+def set_mode(chat_id: int, mode: str) -> None:
+    with STATE_LOCK:
+        cache_set(USER_MODES, chat_id, mode)
+
+
+def send(chat_id: int, text: str, markup: dict = None) -> dict:
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+    if markup:
+        payload["reply_markup"] = markup
+    return tg_call("sendMessage", payload)
+
+
+def button(text: str, data: str = None, url: str = None, style: str = None) -> dict:
+    out = {"text": text}
+    if data:
+        out["callback_data"] = data
+    if url:
+        out["url"] = url
+    if style:
+        out["style"] = style
+    return out
+
+
+def reply_keyboard(lang: str) -> dict:
     # لوحة ثابتة تبقى أسفل المحادثة
+    t = TEXT[lang]
     return {
-        "keyboard": [[{"text": START_BUTTON}, {"text": DECOR_BUTTON}]],
+        "keyboard": [
+            [button(t["start"], style="success"), button(t["menu"], style="primary")],
+            [button(MODES["math"][lang][0]), button(MODES["physics"][lang][0])],
+            [button(MODES["decor"][lang][0]), button(t["lang"], style="primary")],
+        ],
         "resize_keyboard": True,
         "is_persistent": True,
     }
 
 
-def main_keyboard() -> dict:
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "🤖 مساعد عام", "callback_data": "mode:ai"},
-                {"text": "🧮 حل مسائل", "callback_data": "mode:solve"},
-            ],
-            [
-                {"text": "🔓 أدوات فك/أمان", "callback_data": "mode:decode"},
-                {"text": "💻 هندسة وأكواد", "callback_data": "mode:code"},
-            ],
-            [
-                {"text": "✍️ صياغة وتنسيق", "callback_data": "mode:rewrite"},
-                {"text": "📐 تسعير ومقاولات", "callback_data": "mode:quote"},
-            ],
-            [
-                {"text": "✨ زخرفة الأسماء", "callback_data": "mode:decor"},
-            ],
-            [
-                {"text": "🌐 تغيير اللغة", "callback_data": "toggle_lang"},
-                {"text": "📊 حالة النظام", "callback_data": "status"},
-            ],
-            [
-                {"text": f"👤 الحساب الشخصي (@{OWNER_USERNAME})",
-                 "url": f"https://t.me/{OWNER_USERNAME}"},
-            ],
-            [
-                {"text": f"📢 القناة الرسمية (@{CHANNEL_USERNAME})",
-                 "url": f"https://t.me/{CHANNEL_USERNAME}"},
-            ],
-        ]
-    }
+def main_keyboard(lang: str, active: str = "ai") -> dict:
+    t = TEXT[lang]
+
+    def mode_button(key):
+        return button(MODES[key][lang][0], f"mode:{key}",
+                      style="success" if key == active else "primary")
+
+    rows = [[mode_button("ai")]]
+    keys = ["math", "physics", "code", "rewrite", "quote", "decode"]
+    rows += [[mode_button(k) for k in keys[i:i + 2]] for i in range(0, len(keys), 2)]
+    rows += [
+        [mode_button("decor")],
+        [button(t["lang"], "toggle_lang"), button(t["status_btn"], "status")],
+        [button(t["clear_btn"], "clear", style="danger")],
+    ]
+    links = []
+    if OWNER_USERNAME:
+        links.append(button(t["owner_btn"], url=f"https://t.me/{OWNER_USERNAME}"))
+    if CHANNEL_USERNAME:
+        links.append(button(t["channel_btn"], url=f"https://t.me/{CHANNEL_USERNAME}"))
+    if links:
+        rows.append(links)
+    return {"inline_keyboard": rows}
 
 
 def banner_text(chat_id: int) -> str:
-    with STATE_LOCK:
-        lang = USER_LANG.get(chat_id, "ar")
-        mode_key = USER_MODES.get(chat_id, "ai")
-
-    mode_title, _ = MODES.get(mode_key, MODES["ai"])
-    ai_state = "✅ متصل" if GEMINI_API_KEY else "❌ غير مضبوط"
-    owner_line = f"@{OWNER_USERNAME}" + (
-        f" | ID: {OWNER_ID}" if OWNER_ID else ""
-    )
-
-    if lang == "en":
-        return (
-            "╔══════════════════════════════╗\n"
-            "      ✦ KAIROFORGE HQ BOT ✦\n"
-            "╚══════════════════════════════╝\n"
-            f"• Active Mode: {mode_title}\n"
-            f"• AI Engine: {ai_state} ({GEMINI_MODEL})\n"
-            f"• Owner: {owner_line}\n"
-            f"• Channel: @{CHANNEL_USERNAME}\n"
-            "• Dev: مصطفى ابن البصرة\n\n"
-            "Choose a section below or send your message directly:"
-        )
-
+    lang = get_lang(chat_id)
+    t = TEXT[lang]
+    title, hint = MODES.get(get_mode(chat_id), MODES["ai"])[lang]
     return (
-        "╔══════════════════════════════╗\n"
-        "      ✦ بوت كايرو فورج المتكامل ✦\n"
-        "╚══════════════════════════════╝\n"
-        f"• الوضع الحالي: {mode_title}\n"
-        f"• محرك الذكاء: {ai_state} ({GEMINI_MODEL})\n"
-        f"• المالك: {owner_line}\n"
-        f"• القناة: @{CHANNEL_USERNAME}\n"
-        "• المطور: مصطفى ابن البصرة\n\n"
-        "اختر القسم من الأزرار بالأسفل أو أرسل رسالتك مباشرة:"
+        f"<b>{t['title']}</b>\n"
+        f"<i>{t['tagline']}</i>\n\n"
+        f"<blockquote><b>{t['section']}:</b> {title}\n{hint}</blockquote>\n"
+        f"{t['choose']}\n\n"
+        f"<i>{t['dev']}: {t['dev_name']}</i>"
     )
+
+
+def send_panel(chat_id: int) -> None:
+    send(chat_id, banner_text(chat_id), main_keyboard(get_lang(chat_id), get_mode(chat_id)))
+
+
+def send_decorated_name(chat_id: int, name: str) -> None:
+    lang = get_lang(chat_id)
+    t = TEXT[lang]
+    if (len(name) > MAX_NAME_LENGTH or "\n" in name
+            or not any(is_arabic_letter(ch) or ch.isascii() and ch.isalpha() for ch in name)):
+        send(chat_id, t["name_rule"].format(max=MAX_NAME_LENGTH), reply_keyboard(lang))
+        return
+
+    styles = decorate_name(name)
+    message = t["decor_title"].format(count=len(styles))
+
+    for style in styles:
+        line = f"<code>{html.escape(style)}</code>"
+        if len(message) + len(line) > 3500:
+            send(chat_id, message)
+            message = line
+        else:
+            message += "\n\n" + line
+
+    send(chat_id, message, reply_keyboard(lang))
 
 
 def is_channel_member(user_id: int) -> bool:
@@ -285,8 +486,10 @@ def is_channel_member(user_id: int) -> bool:
     )
 
     if not res.get("ok"):
-        log(f"Membership check failed for user={user_id}: {res}")
-        return False
+        reason = str(res.get("description", "")).lower()
+        log(f"Membership check failed for user={user_id}: {reason}")
+        # إذا لم يكن البوت مشرفاً في القناة فلا يمكنه التحقق، فلا نحظر الجميع
+        return "member list is inaccessible" in reason or "chat not found" in reason
 
     member = res.get("result", {})
     status = member.get("status", "")
@@ -300,139 +503,355 @@ def is_channel_member(user_id: int) -> bool:
     return False
 
 
-def _call_gemini(user_id: int, prompt: str) -> str:
+MODE_PROMPTS = {
+    "ai": "Answer any question directly and accurately.",
+    "math": "You are an expert mathematician. Solve step by step, verify the result, and state the final answer clearly.",
+    "physics": "You are an expert physicist. List the givens, the required quantity and the laws used, solve step by step with units, then state the final answer.",
+    "code": "You are a senior software engineer. Give working code in fenced code blocks and explain briefly.",
+    "rewrite": "You rewrite, summarize, format and translate text professionally.",
+    "quote": "You estimate construction materials, quantities and costs. State every assumption and show the calculations.",
+    "decode": "You analyze and decode text, code and links for legitimate and defensive purposes.",
+}
+
+
+def ask_gemini(payload: dict, model: str):
+    return requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        # المفتاح في الترويسة حتى لا يظهر داخل رسائل الأخطاء
+        headers={"x-goog-api-key": GEMINI_API_KEY},
+        json=payload,
+        timeout=45,
+    )
+
+
+def _call_gemini(chat_id: int, prompt: str, attachment: dict = None) -> str:
+    lang = get_lang(chat_id)
     if not GEMINI_API_KEY:
-        return (
-            "⚠️ مفتاح GEMINI_API_KEY غير مضبوط في متغيرات البيئة على FadeHost.\n"
-            "أضفه ثم أعد تشغيل البوت."
-        )
+        return TEXT[lang]["no_ai"]
 
+    mode_key = get_mode(chat_id)
     with STATE_LOCK:
-        mode_key = USER_MODES.get(user_id, "ai")
-        lang = USER_LANG.get(user_id, "ar")
-        history = list(USER_HISTORY.get(user_id, []))
+        history = list(USER_HISTORY.get(chat_id, []))
 
+    language = "Arabic" if lang == "ar" else "English"
     system_instruction = (
-        "You are KairoForge AI assistant developed by مصطفى ابن البصرة. "
-        f"Current mode: {mode_key}. "
-        f"Respond in {'Arabic' if lang == 'ar' else 'English'}. "
-        "Be clear, accurate, concise, and helpful."
+        "You are KairoForge AI assistant developed by مصطفى ابن البصرة (Mustafa Ibn Al-Basra). "
+        f"{MODE_PROMPTS.get(mode_key, MODE_PROMPTS['ai'])} "
+        f"Always reply entirely in {language}, whatever language the question or image is in. "
+        "Your reply is shown in Telegram: never use LaTeX or tables, write formulas with "
+        "plain Unicode symbols (×, ÷, √, ², π, ∫, Δ)."
     )
 
-    contents = history[-6:]
-    contents.append({
-        "role": "user",
-        "parts": [{"text": prompt}]
-    })
+    parts = [{"text": prompt}]
+    if attachment:
+        parts.append({"inline_data": attachment})
 
-    seen_models = []
-    for model in MODEL_FALLBACKS:
-        if model and model not in seen_models:
-            seen_models.append(model)
+    payload = {
+        "system_instruction": {"parts": [{"text": system_instruction}]},
+        "contents": history[-6:] + [{"role": "user", "parts": parts}],
+        "generationConfig": {"maxOutputTokens": 16384},
+    }
 
-    last_err = "unknown error"
+    models = list(dict.fromkeys(m for m in MODEL_FALLBACKS if m))
+    # النماذج المزدحمة مؤخراً تُجرَّب أخيراً حتى لا ينتظر المستخدم
+    models.sort(key=lambda m: MODEL_COOLDOWN.get(m, 0) > time.time())
 
-    for model_name in seen_models:
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model_name}:generateContent?key={GEMINI_API_KEY}"
-        )
-
-        payload = {
-            "system_instruction": {
-                "parts": [{"text": system_instruction}]
-            },
-            "contents": contents,
-            "generationConfig": {
-                "temperature": 0.6,
-                "maxOutputTokens": 2048
-            },
-        }
-
+    for model in models:
         try:
-            r = requests.post(
-                url,
-                json=payload,
-                timeout=45
-            )
+            r = ask_gemini(payload, model)
 
-            if r.status_code == 200:
-                try:
-                    data = r.json()
-                except ValueError:
-                    last_err = "Invalid JSON response from Gemini"
-                    continue
-
-                candidates = data.get("candidates", [])
-
-                if candidates:
-                    parts = (
-                        candidates[0]
-                        .get("content", {})
-                        .get("parts", [])
-                    )
-
-                    answer = "".join(
-                        p.get("text", "")
-                        for p in parts
-                        if isinstance(p, dict)
-                    ).strip()
-
-                    if answer:
-                        history.append({
-                            "role": "user",
-                            "parts": [{"text": prompt}]
-                        })
-
-                        history.append({
-                            "role": "model",
-                            "parts": [{"text": answer}]
-                        })
-
-                        with STATE_LOCK:
-                            cache_set(
-                                USER_HISTORY,
-                                user_id,
-                                history[-12:]
-                            )
-
-                        return answer
-
-                    last_err = "empty response from Gemini"
-                else:
-                    last_err = data.get(
-                        "error", {}
-                    ).get("message", "No candidates returned by Gemini")
-
-            else:
-                detail = r.text[:240]
-                last_err = f"HTTP {r.status_code}: {detail}"
-
-                log(
-                    f"Gemini error [{model_name}] -> {last_err}"
-                )
-
-                if r.status_code in (400, 401, 403):
+            if r.status_code != 200:
+                log(f"Gemini error [{model}] -> HTTP {r.status_code}: {r.text[:240]}")
+                if r.status_code in (429, 500, 503):
+                    MODEL_COOLDOWN[model] = time.time() + 300
+                if r.status_code in (401, 403):
                     break
+                continue
 
-        except requests.RequestException as e:
-            last_err = str(e)
-            log(f"Gemini connection error [{model_name}] -> {last_err}")
+            candidates = r.json().get("candidates") or [{}]
+            answer = "".join(
+                p.get("text", "")
+                for p in candidates[0].get("content", {}).get("parts", [])
+                if not p.get("thought")
+            ).strip()
 
-        except Exception as e:
-            last_err = str(e)
-            log(f"Gemini exception [{model_name}] -> {last_err}")
+            if answer:
+                history += [
+                    {"role": "user", "parts": [{"text": prompt}]},
+                    {"role": "model", "parts": [{"text": answer}]},
+                ]
+                with STATE_LOCK:
+                    cache_set(USER_HISTORY, chat_id, history[-12:])
+                return answer
 
-    return (
-        "❌ تعذر الحصول على رد من Gemini حالياً.\n"
-        f"السبب: {last_err}"
-    )
+            log(f"Gemini empty response [{model}]")
+
+        except (requests.RequestException, ValueError) as e:
+            MODEL_COOLDOWN[model] = time.time() + 300
+            log(f"Gemini connection error [{model}] -> {e}")
+
+    return TEXT[lang]["ai_error"]
 
 
-def call_gemini(user_id: int, prompt: str) -> str:
+def call_gemini(chat_id: int, prompt: str, attachment: dict = None) -> str:
     # منع تداخل طلبات المستخدم الواحد وضياع سجل المحادثة
-    with get_user_lock(user_id):
-        return _call_gemini(user_id, prompt)
+    with get_user_lock(chat_id):
+        return _call_gemini(chat_id, prompt, attachment)
+
+
+def split_text(text: str, limit: int = 3000) -> list:
+    chunks = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        chunk, text = text[:cut], text[cut:].lstrip("\n")
+        # إذا انقطع مقطع كود نغلقه ونفتحه في الرسالة التالية
+        if chunk.count("```") % 2:
+            chunk += "\n```"
+            text = "```\n" + text
+        chunks.append(chunk)
+    chunks.append(text)
+    return chunks
+
+
+def to_html(text: str) -> str:
+    out = []
+    for i, part in enumerate(text.split("```")):
+        if i % 2:
+            code = re.sub(r"\A[\w+#.-]*\n", "", part)
+            out.append(f"<pre>{html.escape(code.strip(chr(10)))}</pre>")
+            continue
+        for j, piece in enumerate(re.split(r"`([^`\n]+)`", part)):
+            piece = html.escape(piece)
+            if j % 2:
+                out.append(f"<code>{piece}</code>")
+                continue
+            piece = re.sub(r"(?m)^#{1,6}\s+(.+)$", lambda m: "<b>" + m.group(1).replace("**", "") + "</b>", piece)
+            piece = re.sub(r"\*\*([^\n]+?)\*\*", r"<b>\1</b>", piece)
+            piece = re.sub(r"(?m)^(\s*)[*-] ", r"\1• ", piece)
+            out.append(piece)
+    return "".join(out)
+
+
+def send_answer(chat_id: int, reply: str) -> None:
+    for chunk in split_text(reply):
+        if not send(chat_id, to_html(chunk)).get("ok"):
+            tg_call("sendMessage", {"chat_id": chat_id, "text": chunk})
+
+
+def download_file(file_id: str):
+    info = tg_call("getFile", {"file_id": file_id})
+    path = info.get("result", {}).get("file_path")
+    if not path:
+        return None
+    try:
+        r = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{path}", timeout=45)
+        r.raise_for_status()
+        return r.content
+    except requests.RequestException as e:
+        log(f"File download failed: {type(e).__name__}")
+        return None
+
+
+def answer_question(chat_id: int, prompt: str, media: tuple = None) -> None:
+    done = threading.Event()
+
+    def keep_typing():
+        while not done.is_set():
+            tg_call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+            done.wait(4.5)
+
+    threading.Thread(target=keep_typing, daemon=True).start()
+
+    try:
+        with AI_SEMAPHORE:
+            attachment = None
+            if media and GEMINI_API_KEY:
+                content = download_file(media[0])
+                if content is None:
+                    send(chat_id, TEXT[get_lang(chat_id)]["file_fail"])
+                    return
+                attachment = {"mime_type": media[1], "data": base64.b64encode(content).decode()}
+            reply = call_gemini(chat_id, prompt, attachment)
+        done.set()
+        send_answer(chat_id, reply)
+    except Exception as e:
+        log(f"Worker exception chat={chat_id}: {e}")
+        send(chat_id, TEXT[get_lang(chat_id)]["ai_error"])
+    finally:
+        done.set()
+
+
+def toggle_language(chat_id: int) -> str:
+    lang = "en" if get_lang(chat_id) == "ar" else "ar"
+    set_lang(chat_id, lang)
+    # رسالة جديدة حتى تتبدل لوحة الأزرار السفلية أيضاً
+    send(chat_id, TEXT[lang]["lang_set"], reply_keyboard(lang))
+    return lang
+
+
+def clear_history(chat_id: int) -> None:
+    with get_user_lock(chat_id):
+        with STATE_LOCK:
+            USER_HISTORY.pop(chat_id, None)
+    send(chat_id, TEXT[get_lang(chat_id)]["cleared"])
+
+
+def handle_callback(cq: dict) -> None:
+    data = cq.get("data", "")
+    msg = cq.get("message", {})
+    chat_id = msg.get("chat", {}).get("id")
+    msg_id = msg.get("message_id")
+    user_id = cq.get("from", {}).get("id", chat_id)
+
+    def answer(text: str = None):
+        payload = {"callback_query_id": cq.get("id")}
+        if text:
+            payload["text"] = text
+        tg_call("answerCallbackQuery", payload)
+
+    def redraw():
+        tg_call("editMessageText", {
+            "chat_id": chat_id,
+            "message_id": msg_id,
+            "text": banner_text(chat_id),
+            "parse_mode": "HTML",
+            "reply_markup": main_keyboard(get_lang(chat_id), get_mode(chat_id)),
+        })
+
+    if not chat_id:
+        answer()
+        return
+
+    lang = get_lang(chat_id)
+    t = TEXT[lang]
+
+    if data.startswith("mode:") and data[5:] in MODES:
+        set_mode(chat_id, data[5:])
+        answer(f"{t['activated']}: {MODES[data[5:]][lang][0]}")
+        redraw()
+    elif data == "toggle_lang":
+        answer()
+        toggle_language(chat_id)
+        redraw()
+    elif data == "status":
+        answer()
+        send(chat_id, t["status"].format(ai=t["ai_on"] if GEMINI_API_KEY else t["ai_off"]))
+    elif data == "clear":
+        answer()
+        clear_history(chat_id)
+    elif data == "check_join":
+        if is_channel_member(user_id):
+            answer()
+            send(chat_id, t["joined"], reply_keyboard(lang))
+        else:
+            answer(t["not_joined"])
+    else:
+        answer()
+
+
+def button_action(text: str):
+    """يعرف زر اللوحة السفلية بأي لغة كان: (الإجراء، لغة الزر)."""
+    for lang, t in TEXT.items():
+        actions = {
+            t["start"]: "start",
+            t["menu"]: "menu",
+            t["lang"]: "lang",
+            MODES["math"][lang][0]: "math",
+            MODES["physics"][lang][0]: "physics",
+            MODES["decor"][lang][0]: "decor",
+        }
+        if text in actions:
+            return actions[text], lang
+    return None, None
+
+
+def handle_message(msg: dict, update_id) -> None:
+    chat_id = msg.get("chat", {}).get("id")
+    user_id = msg.get("from", {}).get("id", chat_id)
+    text = (msg.get("text") or msg.get("caption") or "").strip()
+
+    media = None
+    size = 0
+    if msg.get("photo"):
+        photo = msg["photo"][-1]
+        media, size = (photo["file_id"], "image/jpeg"), photo.get("file_size", 0)
+    elif msg.get("document"):
+        doc = msg["document"]
+        mime = doc.get("mime_type", "")
+        if mime.startswith("image/") or mime == "application/pdf":
+            media, size = (doc["file_id"], mime), doc.get("file_size", 0)
+
+    private = msg.get("chat", {}).get("type", "private") == "private"
+    if not chat_id or not (text or media or (private and (msg.get("voice") or msg.get("document")))):
+        return
+
+    log(f"Incoming update_id={update_id} chat={chat_id} text={text[:40]!r}")
+
+    command = ""
+    if msg.get("text"):
+        command = text.split()[0].split("@")[0].lower()
+
+    action, button_lang = button_action(msg.get("text", "").strip())
+    if button_lang and action != "lang" and button_lang != get_lang(chat_id):
+        set_lang(chat_id, button_lang)
+
+    lang = get_lang(chat_id)
+    t = TEXT[lang]
+
+    if command == "/start" or action == "start":
+        # كل بدء تشغيل يرجع للوضع العام
+        set_mode(chat_id, "ai")
+        send(chat_id, t["started"], reply_keyboard(lang))
+        send_panel(chat_id)
+        return
+
+    if command == "/menu" or action == "menu":
+        send_panel(chat_id)
+        return
+
+    if command == "/lang" or action == "lang":
+        toggle_language(chat_id)
+        send_panel(chat_id)
+        return
+
+    if command in ("/owner", "/about"):
+        send(chat_id, t["about"].format(
+            owner=OWNER_USERNAME, channel=CHANNEL_USERNAME, dev=t["dev_name"]))
+        return
+
+    if command == "/clear":
+        clear_history(chat_id)
+        return
+
+    mode = "decor" if command == "/decor" else action if action in MODES else None
+    if mode:
+        set_mode(chat_id, mode)
+        title, hint = MODES[mode][lang]
+        send(chat_id, f"<b>{title}</b>\n{hint}", reply_keyboard(lang))
+        return
+
+    if not is_channel_member(user_id):
+        send(chat_id, t["join"].format(channel=CHANNEL_USERNAME), {"inline_keyboard": [
+            [button(t["join_btn"], url=f"https://t.me/{CHANNEL_USERNAME}", style="primary")],
+            [button(t["check_btn"], "check_join", style="success")],
+        ]})
+        return
+
+    if size > MAX_FILE_BYTES:
+        send(chat_id, t["file_big"])
+        return
+
+    if not text and not media:
+        send(chat_id, t["unsupported"])
+        return
+
+    if get_mode(chat_id) == "decor" and not media:
+        send_decorated_name(chat_id, text)
+        return
+
+    answer_question(chat_id, text or t["photo_prompt"], media)
 
 
 def handle_update(update: dict) -> None:
@@ -448,266 +867,12 @@ def handle_update(update: dict) -> None:
                 cache_set(SEEN_UPDATES, update_id, True)
 
         if "callback_query" in update:
-            cq = update["callback_query"]
-            cq_id = cq.get("id")
-            data = cq.get("data", "")
-            msg = cq.get("message", {})
-            chat_id = msg.get("chat", {}).get("id")
-            msg_id = msg.get("message_id")
-
-            if not chat_id:
-                if cq_id:
-                    tg_call(
-                        "answerCallbackQuery",
-                        {"callback_query_id": cq_id}
-                    )
-                return
-
-            if data.startswith("mode:"):
-                mode_key = data.split(":", 1)[1]
-
-                if mode_key in MODES:
-                    with STATE_LOCK:
-                        cache_set(USER_MODES, chat_id, mode_key)
-
-                    title, hint = MODES[mode_key]
-
-                    tg_call(
-                        "answerCallbackQuery",
-                        {
-                            "callback_query_id": cq_id,
-                            "text": f"تم التفعيل: {title}"
-                        }
-                    )
-
-                    tg_call(
-                        "editMessageText",
-                        {
-                            "chat_id": chat_id,
-                            "message_id": msg_id,
-                            "text": f"{banner_text(chat_id)}\n\n✅ {hint}",
-                            "reply_markup": main_keyboard(),
-                        },
-                    )
-
-                else:
-                    tg_call(
-                        "answerCallbackQuery",
-                        {
-                            "callback_query_id": cq_id,
-                            "text": "القسم غير موجود"
-                        }
-                    )
-
-            elif data == "toggle_lang":
-                with STATE_LOCK:
-                    current = USER_LANG.get(chat_id, "ar")
-                    new_lang = "en" if current == "ar" else "ar"
-                    cache_set(USER_LANG, chat_id, new_lang)
-
-                tg_call(
-                    "answerCallbackQuery",
-                    {
-                        "callback_query_id": cq_id,
-                        "text": f"Language: {new_lang.upper()}"
-                    }
-                )
-
-                tg_call(
-                    "editMessageText",
-                    {
-                        "chat_id": chat_id,
-                        "message_id": msg_id,
-                        "text": banner_text(chat_id),
-                        "reply_markup": main_keyboard(),
-                    },
-                )
-
-            elif data == "status":
-                tg_call(
-                    "answerCallbackQuery",
-                    {
-                        "callback_query_id": cq_id,
-                        "text": "النظام يعمل"
-                    }
-                )
-
-                tg_call(
-                    "sendMessage",
-                    {
-                        "chat_id": chat_id,
-                        "text": (
-                            "📊 حالة البوت\n"
-                            f"• Port: {PORT}\n"
-                            f"• Webhook: {WEBHOOK_URL or 'غير مضبوط'}\n"
-                            f"• Gemini Key: "
-                            f"{'مضبوط' if GEMINI_API_KEY else 'مفقود'}\n"
-                            f"• Model: {GEMINI_MODEL}"
-                        ),
-                    },
-                )
-
-            else:
-                if cq_id:
-                    tg_call(
-                        "answerCallbackQuery",
-                        {"callback_query_id": cq_id}
-                    )
-
+            handle_callback(update["callback_query"])
             return
 
         msg = update.get("message") or update.get("edited_message")
-
-        if not msg:
-            return
-
-        chat_id = msg.get("chat", {}).get("id")
-        user = msg.get("from", {})
-        user_id = user.get("id", chat_id)
-        text = (msg.get("text") or "").strip()
-
-        if not chat_id or not text:
-            return
-
-        log(
-            f"Incoming update_id={update_id} "
-            f"chat={chat_id} text={text[:40]!r}"
-        )
-
-        command = text.split()[0].split("@")[0].lower()
-
-        if command in ("/start", "/menu") or text == START_BUTTON:
-            # كل بدء تشغيل يرجع للوضع العام
-            with STATE_LOCK:
-                cache_set(USER_MODES, chat_id, "ai")
-
-            tg_call(
-                "sendMessage",
-                {
-                    "chat_id": chat_id,
-                    "text": "✅ بدأ التشغيل",
-                    "reply_markup": reply_keyboard(),
-                },
-            )
-            tg_call(
-                "sendMessage",
-                {
-                    "chat_id": chat_id,
-                    "text": banner_text(chat_id),
-                    "reply_markup": main_keyboard(),
-                },
-            )
-            return
-
-        if command in ("/owner", "/about"):
-            tg_call(
-                "sendMessage",
-                {
-                    "chat_id": chat_id,
-                    "text": (
-                        "👤 معلومات المالك والنظام\n"
-                        f"• الحساب الشخصي: @{OWNER_USERNAME}\n"
-                        f"• القناة: @{CHANNEL_USERNAME}\n"
-                        "• المطور: مصطفى ابن البصرة"
-                    ),
-                    "reply_markup": main_keyboard(),
-                },
-            )
-            return
-
-        if command == "/clear":
-            with get_user_lock(user_id):
-                with STATE_LOCK:
-                    USER_HISTORY.pop(user_id, None)
-
-            tg_call(
-                "sendMessage",
-                {
-                    "chat_id": chat_id,
-                    "text": "🧹 تم مسح سجل المحادثة."
-                }
-            )
-            return
-
-        wants_decor = command == "/decor" or text == DECOR_BUTTON
-
-        if wants_decor:
-            with STATE_LOCK:
-                cache_set(USER_MODES, chat_id, "decor")
-
-            tg_call(
-                "sendMessage",
-                {
-                    "chat_id": chat_id,
-                    "text": f"{DECOR_BUTTON}\n{MODES['decor'][1]}",
-                    "reply_markup": reply_keyboard(),
-                },
-            )
-            return
-
-        if not is_channel_member(user_id):
-            tg_call(
-                "sendMessage",
-                {
-                    "chat_id": chat_id,
-                    "text": (
-                        f"⚠️ يرجى الاشتراك في القناة "
-                        f"@{CHANNEL_USERNAME} أولاً ثم أعد المحاولة."
-                    ),
-                    "reply_markup": main_keyboard(),
-                },
-            )
-            return
-
-        with STATE_LOCK:
-            mode_key = USER_MODES.get(chat_id, "ai")
-
-        if mode_key == "decor":
-            send_decorated_name(chat_id, text)
-            return
-
-        tg_call(
-            "sendChatAction",
-            {
-                "chat_id": chat_id,
-                "action": "typing"
-            }
-        )
-
-        def worker():
-            try:
-                with AI_SEMAPHORE:
-                    reply = call_gemini(user_id, text)
-
-                for i in range(0, len(reply), 3800):
-                    chunk = reply[i:i + 3800]
-
-                    payload = {
-                        "chat_id": chat_id,
-                        "text": chunk,
-                    }
-
-                    if i == 0:
-                        payload["reply_markup"] = main_keyboard()
-
-                    result = tg_call("sendMessage", payload)
-
-                    if not result.get("ok"):
-                        log(
-                            f"Failed to send reply to chat={chat_id}: "
-                            f"{result}"
-                        )
-                        break
-
-            except Exception as e:
-                log(
-                    f"Worker exception chat={chat_id}: {e}"
-                )
-
-        threading.Thread(
-            target=worker,
-            daemon=True
-        ).start()
+        if msg:
+            handle_message(msg, update_id)
 
     except Exception as e:
         log(f"handle_update exception: {e}")
@@ -715,17 +880,7 @@ def handle_update(update: dict) -> None:
 
 def setup_commands() -> None:
     # زر القائمة بجانب خانة الكتابة، ويظهر فيه أمر بدء التشغيل دائماً
-    tg_call(
-        "setMyCommands",
-        {
-            "commands": [
-                {"command": "start", "description": "▶️ بدء التشغيل"},
-                {"command": "decor", "description": "✨ زخرفة الأسماء"},
-                {"command": "clear", "description": "🧹 مسح المحادثة"},
-                {"command": "about", "description": "👤 معلومات البوت"},
-            ]
-        },
-    )
+    tg_call("setMyCommands", {"commands": command_list(DEFAULT_LANG)})
     tg_call("setChatMenuButton", {"menu_button": {"type": "commands"}})
 
 
