@@ -1,5 +1,6 @@
 import base64
 import html
+import io
 import json
 import os
 import re
@@ -9,10 +10,12 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 import requests
+from docx import Document
 
 # ==============================================================================
 #  ✦ KAIROFORGE BOT — FULL EDITION ✦
@@ -33,6 +36,8 @@ OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else None
 MAX_CONCURRENT_AI = int(os.getenv("MAX_CONCURRENT_AI", "4"))
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
 MAX_FILE_BYTES = 10 * 1024 * 1024
+MAX_DOC_CHARS = 50000
+TEXT_EXTS = (".txt", ".md", ".csv", ".json")
 
 # التحميل من تيك توك وانستغرام
 INSTAGRAM_SESSIONID = os.getenv("INSTAGRAM_SESSIONID", "").strip()
@@ -76,6 +81,10 @@ MODES = {
         "ar": ("⚛️ الفيزياء", "أرسل مسألة الفيزياء كتابةً أو صورةً: المعطيات ثم القانون ثم الحل."),
         "en": ("⚛️ Physics", "Send the physics problem as text or a photo: givens, law, then solution."),
     },
+    "chemistry": {
+        "ar": ("🧪 الكيمياء", "أرسل سؤال الكيمياء كتابةً أو صورةً وسأحله مع المعادلات والتفسير."),
+        "en": ("🧪 Chemistry", "Send the chemistry question as text or a photo: equations and explanation included."),
+    },
     "code": {
         "ar": ("💻 البرمجة", "أرسل الكود أو وصف البرنامج للمراجعة أو البناء."),
         "en": ("💻 Programming", "Send code or describe the program you want reviewed or built."),
@@ -108,7 +117,7 @@ TEXT = {
         "menu": "📋 الأقسام",
         "lang": "🌐 English",
         "title": "✦ بوت كايرو فورج ✦",
-        "tagline": "رياضيات • فيزياء • برمجة • زخرفة • أي سؤال",
+        "tagline": "رياضيات • فيزياء • كيمياء • برمجة • زخرفة • أي سؤال",
         "section": "القسم الحالي",
         "dev": "المطور",
         "dev_name": "مصطفى ابن البصرة",
@@ -141,7 +150,9 @@ TEXT = {
         "ai_error": "❌ تعذر الحصول على رد الآن. حاول بعد قليل.",
         "file_big": "⚠️ الملف كبير. الحد الأقصى 10 ميغابايت.",
         "file_fail": "❌ تعذر تحميل الملف. أرسله مرة ثانية.",
-        "unsupported": "⚠️ أرسل نصاً أو صورة أو ملف PDF.",
+        "unsupported": "⚠️ أرسل نصاً أو صورة أو ملف PDF أو Word أو ملفاً نصياً.",
+        "file_prompt": "لخص محتوى هذا الملف واستخرج أهم النقاط.",
+        "file_unreadable": "❌ تعذرت قراءة الملف. تأكد أنه سليم ويحتوي على نص.",
         "photo_prompt": "حل ما في هذه الصورة واشرحه.",
         "cmd_start": "▶️ بدء التشغيل",
         "cmd_menu": "📋 الأقسام",
@@ -160,7 +171,7 @@ TEXT = {
         "menu": "📋 Sections",
         "lang": "🌐 العربية",
         "title": "✦ KairoForge Bot ✦",
-        "tagline": "Math • Physics • Code • Decoration • Any question",
+        "tagline": "Math • Physics • Chemistry • Code • Decoration • Any question",
         "section": "Current section",
         "dev": "Developer",
         "dev_name": "Mustafa Ibn Al-Basra",
@@ -193,7 +204,9 @@ TEXT = {
         "ai_error": "❌ Could not get an answer right now. Please try again shortly.",
         "file_big": "⚠️ The file is too large. The limit is 10 MB.",
         "file_fail": "❌ Could not download the file. Please send it again.",
-        "unsupported": "⚠️ Send text, a photo or a PDF.",
+        "unsupported": "⚠️ Send text, a photo, a PDF, a Word file or a text file.",
+        "file_prompt": "Summarize this file and list the key points.",
+        "file_unreadable": "❌ Could not read the file. Check that it is valid and contains text.",
         "photo_prompt": "Solve and explain what is in this image.",
         "cmd_start": "▶️ Start",
         "cmd_menu": "📋 Sections",
@@ -455,7 +468,7 @@ def main_keyboard(lang: str, active: str = "ai") -> dict:
                       style="success" if key == active else "primary")
 
     rows = [[mode_button("ai")], [mode_button("download")]]
-    keys = ["math", "physics", "code", "rewrite", "quote", "decode"]
+    keys = ["math", "physics", "chemistry", "code", "rewrite", "quote", "decode"]
     rows += [[mode_button(k) for k in keys[i:i + 2]] for i in range(0, len(keys), 2)]
     rows += [
         [mode_button("decor")],
@@ -560,6 +573,7 @@ MODE_PROMPTS = {
     "ai": "Answer any question directly and accurately.",
     "math": "You are an expert mathematician. Solve step by step, verify the result, and state the final answer clearly.",
     "physics": "You are an expert physicist. List the givens, the required quantity and the laws used, solve step by step with units, then state the final answer.",
+    "chemistry": "You are an expert chemist. Solve step by step, write balanced equations, explain the reasoning and state the final answer.",
     "code": "You are a senior software engineer. Give working code in fenced code blocks and explain briefly.",
     "rewrite": "You rewrite, summarize, format and translate text professionally.",
     "quote": "You estimate construction materials, quantities and costs. State every assumption and show the calculations.",
@@ -707,6 +721,27 @@ def download_file(file_id: str):
         return None
 
 
+def document_text(content: bytes, kind: str) -> str:
+    """نص ملف Word أو ملف نصي، وسلسلة فارغة إذا تعذرت قراءته."""
+    try:
+        if kind == "docx":
+            # ملف docx مضغوط: نرفض ما يتضخم كثيراً عند فكه
+            with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                if sum(i.file_size for i in archive.infolist()) > 5 * MAX_FILE_BYTES:
+                    return ""
+            document = Document(io.BytesIO(content))
+            lines = [p.text for p in document.paragraphs]
+            lines += [" | ".join(c.text for c in row.cells)
+                      for table in document.tables for row in table.rows]
+            text = "\n".join(lines)
+        else:
+            text = content.decode("utf-8-sig", errors="replace")
+    except Exception as e:
+        log(f"Document read failed: {type(e).__name__}")
+        return ""
+    return text.strip()[:MAX_DOC_CHARS]
+
+
 def answer_question(chat_id: int, prompt: str, media: tuple = None) -> None:
     done = threading.Event()
 
@@ -725,7 +760,14 @@ def answer_question(chat_id: int, prompt: str, media: tuple = None) -> None:
                 if content is None:
                     send(chat_id, TEXT[get_lang(chat_id)]["file_fail"])
                     return
-                attachment = {"mime_type": media[1], "data": base64.b64encode(content).decode()}
+                mime = media[1]
+                if mime in ("docx", "text"):
+                    text = document_text(content, mime)
+                    if not text:
+                        send(chat_id, TEXT[get_lang(chat_id)]["file_unreadable"])
+                        return
+                    mime, content = "text/plain", text.encode()
+                attachment = {"mime_type": mime, "data": base64.b64encode(content).decode()}
             reply = call_gemini(chat_id, prompt, attachment)
         done.set()
         send_answer(chat_id, reply)
@@ -993,7 +1035,12 @@ def handle_message(msg: dict, update_id) -> None:
     elif msg.get("document"):
         doc = msg["document"]
         mime = doc.get("mime_type", "")
-        if mime.startswith("image/") or mime == "application/pdf":
+        ext = os.path.splitext(doc.get("file_name", ""))[1].lower()
+        if ext == ".docx":
+            mime = "docx"
+        elif ext in TEXT_EXTS:
+            mime = "text"
+        if mime.startswith("image/") or mime in ("application/pdf", "docx", "text"):
             media, size = (doc["file_id"], mime), doc.get("file_size", 0)
 
     private = msg.get("chat", {}).get("type", "private") == "private"
@@ -1077,7 +1124,8 @@ def handle_message(msg: dict, update_id) -> None:
         send_decorated_name(chat_id, text)
         return
 
-    answer_question(chat_id, text or t["photo_prompt"], media)
+    default = "photo_prompt" if media and media[1].startswith("image/") else "file_prompt"
+    answer_question(chat_id, text or t[default], media)
 
 
 def handle_update(update: dict) -> None:
